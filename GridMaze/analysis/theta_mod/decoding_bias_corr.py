@@ -43,8 +43,7 @@ from GridMaze.analysis.neGLM import variance_explained_null as ve
 # %% Global Variables
 from GridMaze.paths import EXPERIMENT_INFO_PATH, RESULTS_PATH
 
-RESULTS_DIR = RESULTS_PATH / "theta_mod" / "decoding_error_corr_v2"
-RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+RESULTS_DIR = RESULTS_PATH / "theta_mod"
 
 with open(EXPERIMENT_INFO_PATH / "subject_IDs.json", "r") as input_file:
     SUBJECT_IDS = json.load(input_file)
@@ -225,16 +224,11 @@ def get_decoding_error_corr_df(
     per-session parameter overrides (envelope, mincount, sum_spike_window,
     multi_bin_K, etc.).
     """
-    # if save_label is not None:
-    #     tests_dir = RESULTS_DIR / "tests"
-    #     tests_dir.mkdir(parents=True, exist_ok=True)
-    #     save_path = tests_dir / f"{save_label}.parquet"
-    # else:
-    #     save_path = RESULTS_DIR / "decoding_error_corr_df.parquet"
-    # if save_path.exists() and not save:
-    #     if verbose:
-    #         print(f"Loading cached results from {save_path} ...")
-    #     return pd.read_parquet(save_path)
+    save_path = RESULTS_DIR / "decoding_bias_corr_df.parquet"
+    if save_path.exists() and not save:
+        if verbose:
+            print(f"Loading cached results from {save_path} ...")
+        return pd.read_parquet(save_path)
 
     distance_tuned, place_tuned = get_tuned_neurons()
 
@@ -282,11 +276,11 @@ def get_decoding_error_corr_df(
     if not results_dfs:
         return pd.DataFrame()
     results_df = pd.concat(results_dfs, axis=0, ignore_index=True)
-    # if save:
-    #     save_path.parent.mkdir(parents=True, exist_ok=True)
-    #     results_df.to_parquet(save_path)
-    #     if verbose:
-    #         print(f"Saved results to {save_path}.")
+    if save:
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        results_df.to_parquet(save_path)
+        if verbose:
+            print(f"Saved results to {save_path}.")
     return results_df
 
 
