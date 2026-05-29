@@ -668,6 +668,7 @@ def aggregate_to_d2(
     match_n_bins=10,
     match_repeats=20,
     match_within="session_name",
+    category_map=None,
     random_state=0,
 ):
     """Aggregate sample-level df → unique Poisson D² per variable, optionally after
@@ -677,6 +678,13 @@ def aggregate_to_d2(
         place_direction  : 1 - D_full / D_reduced_pd
         distance_to_goal : 1 - D_full / D_reduced_dtg
         combined         : 1 - D_full / D_null
+
+    `category_map` optionally remaps the `category` column BEFORE pooling, to merge
+    categories — e.g. {"chose_structure": "disagree", "chose_habit": "disagree"} pools
+    those decisions into one "disagree" condition (unmapped categories pass through). This
+    must happen pre-pooling: a merged condition's D² is the deviance ratio over the UNION of
+    its bins, not the average of the separate D²s. Reference the merged labels in
+    `match_categories` and downstream `categories`.
 
     `match`:
         None           : pool all decisions (no control).
@@ -698,6 +706,8 @@ def aggregate_to_d2(
     """
     if samples_df.empty:
         return pd.DataFrame(columns=_D2_COLS)
+    if category_map:
+        samples_df = samples_df.assign(category=samples_df["category"].replace(category_map))
     if match is None:
         result = _aggregate_core(samples_df)
     else:
@@ -820,6 +830,7 @@ def plot_session_decision_encoding(
     match_n_bins=10,
     match_repeats=20,
     match_within="session_name",
+    category_map=None,
     random_state=0,
     window=(-1.5, 1.5),
     ax=None,
@@ -831,12 +842,14 @@ def plot_session_decision_encoding(
     `match_*`) is a plot-time switch: None | "mean" | "distribution".
 
     `variable ∈ {"place_direction", "distance_to_goal", "combined"}` selects which
-    unique-variance metric to plot. `window` (xlim) restricts the displayed offset range.
+    unique-variance metric to plot. `category_map` merges categories before pooling
+    (see `aggregate_to_d2`); reference the merged labels in `categories`. `window` (xlim)
+    restricts the displayed offset range.
     """
     if ax is None:
         _, ax = plt.subplots(1, 1, figsize=(5, 3))
     if colors is None:
-        colors = {"agree": "grey", "chose_structure": "blueviolet", "chose_habit": "hotpink"}
+        colors = {"agree": "grey", "chose_structure": "blueviolet", "chose_habit": "hotpink", "disagree": "teal"}
 
     summary_df = aggregate_to_d2(
         samples_df,
@@ -847,6 +860,7 @@ def plot_session_decision_encoding(
         match_n_bins=match_n_bins,
         match_repeats=match_repeats,
         match_within=match_within,
+        category_map=category_map,
         random_state=random_state,
     )
     df_var = summary_df[summary_df.variable == variable]
@@ -966,11 +980,11 @@ def plot_decision_encoding(
 
     Returns stats_df from `_pairwise_category_stats` for inspection.
     """
-    category_abbr = {"agree": "A", "chose_structure": "S", "chose_habit": "H", "chose_neither": "N"}
+    category_abbr = {"agree": "A", "chose_structure": "S", "chose_habit": "H", "chose_neither": "N", "disagree": "D"}
     if ax is None:
         _, ax = plt.subplots(1, 1, figsize=(5, 3))
     if colors is None:
-        colors = {"agree": "grey", "chose_structure": "blueviolet", "chose_habit": "hotpink"}
+        colors = {"agree": "grey", "chose_structure": "blueviolet", "chose_habit": "hotpink", "disagree": "teal"}
 
     df_var = summary_df[summary_df.variable == variable]
     ax.spines[["top", "right"]].set_visible(False)
@@ -1040,3 +1054,165 @@ def plot_decision_encoding(
 
     ax.legend(fontsize=8, frameon=False)
     return stats_df
+
+
+# %% DTG matching diagnostics
+
+
+def get_matched_samples(
+    samples_df,
+    match,
+    match_categories=None,
+    match_var="distance_to_goal",
+    match_window=(-1, 0),
+    match_n_bins=10,
+    match_within="session_name",
+    random_state=0,
+):
+    """Return the subset of `samples_df` whose decisions survive `match` (one representative
+    draw — distribution matching is stochastic, mean matching deterministic), applying the
+    same per-`match_within` logic as `aggregate_to_d2`. Use to inspect/plot what matching
+    does to the DTG distributions. `match=None` returns the (category-filtered) raw samples.
+    """
+    if match is None:
+        return samples_df if match_categories is None else samples_df[samples_df.category.isin(list(match_categories))]
+
+    def _keep(group_df):
+        keys = _decision_match_keys(group_df, match_var=match_var, window=match_window)
+        if match_categories is not None:
+            keys = keys[keys.category.isin(list(match_categories))]
+        if keys.empty:
+            return None
+        dset = _match_decisions(keys, method=match, n_bins=match_n_bins, n_repeats=1, random_state=random_state)[0]
+        return group_df[group_df.decision_id.isin(dset)]
+
+    if match_within is None:
+        # global scope: disambiguate decision_id by session so cross-session ids can't merge
+        uid = samples_df.session_name.astype(str) + "||" + samples_df.decision_id.astype(str)
+        kept = _keep(samples_df.assign(decision_id=uid))
+        return samples_df[uid.isin(kept.decision_id)] if kept is not None else samples_df.iloc[:0]
+
+    parts = [k for _, gdf in samples_df.groupby(match_within, sort=False) if (k := _keep(gdf)) is not None]
+    return pd.concat(parts, ignore_index=True) if parts else samples_df.iloc[:0]
+
+
+def matching_retention(
+    samples_df,
+    match,
+    match_categories=("chose_structure", "chose_habit"),
+    match_var="distance_to_goal",
+    match_window=(-1, 0),
+    match_n_bins=10,
+    match_within="session_name",
+    random_state=0,
+    verbose=True,
+):
+    """Per-category unique-decision counts before vs after matching, with % retained.
+    Quantifies how much data each matching procedure removes."""
+
+    def _ndecisions(df):
+        uid = df.session_name.astype(str) + "||" + df.decision_id.astype(str)
+        return uid.groupby(df.category.values).nunique()
+
+    raw = samples_df[samples_df.category.isin(list(match_categories))]
+    matched = get_matched_samples(
+        samples_df, match, match_categories=match_categories, match_var=match_var,
+        match_window=match_window, match_n_bins=match_n_bins, match_within=match_within, random_state=random_state,
+    )
+    out = pd.DataFrame({"n_raw": _ndecisions(raw), "n_matched": _ndecisions(matched)}).fillna(0).astype(int)
+    out["pct_kept"] = (100 * out.n_matched / out.n_raw.replace(0, np.nan)).round(1)
+    if verbose:
+        print(f"matching retention (match={match!r}, window={match_window!r}, within={match_within!r}):")
+        print(out.to_string())
+    return out
+
+
+def plot_dtg_distribution(
+    samples_df,
+    categories=("chose_structure", "chose_habit"),
+    match=None,
+    match_var="distance_to_goal",
+    match_window=(-1, 0),
+    match_n_bins=10,
+    match_within="session_name",
+    random_state=0,
+    n_hist_bins=30,
+    colors=None,
+    ax=None,
+):
+    """Per-category distribution of the per-decision DTG key (the value matching equalises),
+    on the (optionally matched) samples. Call with match=None for raw, "mean"/"distribution"
+    for matched — overlay across calls/subplots to see what matching does.
+    """
+    if ax is None:
+        _, ax = plt.subplots(1, 1, figsize=(4, 3))
+    if colors is None:
+        colors = {"agree": "grey", "chose_structure": "blueviolet", "chose_habit": "hotpink", "disagree": "teal"}
+    matched = get_matched_samples(
+        samples_df, match, match_categories=categories, match_var=match_var, match_window=match_window,
+        match_n_bins=match_n_bins, match_within=match_within, random_state=random_state,
+    )
+    # one key per (session, decision) so clusters don't multiply-count and ids don't collide
+    if match_window == "decision":
+        win = matched[np.isclose(matched.offset, 0.0, atol=1e-6)]
+    else:
+        lo, hi = match_window
+        win = matched[(matched.offset >= lo) & (matched.offset <= hi)]
+    keys = win.groupby(["session_name", "decision_id", "category"], as_index=False)[match_var].mean()
+    edges = np.histogram_bin_edges(keys[match_var].dropna().values, bins=n_hist_bins)
+    ax.spines[["top", "right"]].set_visible(False)
+    for cat in categories:
+        vals = keys.loc[keys.category == cat, match_var].dropna().values
+        if len(vals):
+            ax.hist(vals, bins=edges, density=True, histtype="step", lw=2, color=colors.get(cat, "k"), label=cat)
+    ax.set_xlabel(f"{match_var} ({'at decision' if match_window == 'decision' else match_window})")
+    ax.set_ylabel("density")
+    ax.set_title(f"match={match}", fontsize=9)
+    ax.legend(fontsize=8, frameon=False)
+
+
+def plot_dtg_by_offset(
+    samples_df,
+    categories=("chose_structure", "chose_habit"),
+    match=None,
+    match_var="distance_to_goal",
+    match_window=(-1, 0),
+    match_n_bins=10,
+    match_within="session_name",
+    random_state=0,
+    window=(-1.5, 1.5),
+    colors=None,
+    ax=None,
+):
+    """Mean ± SEM distance-to-goal across subjects vs offset, per category, on the
+    (optionally matched) samples. Shows the DTG confound and how matching equalises it
+    around the decision (post-decision divergence is the causal consequence of the choice).
+    """
+    if ax is None:
+        _, ax = plt.subplots(1, 1, figsize=(5, 3))
+    if colors is None:
+        colors = {"agree": "grey", "chose_structure": "blueviolet", "chose_habit": "hotpink", "disagree": "teal"}
+    matched = get_matched_samples(
+        samples_df, match, match_categories=categories, match_var=match_var, match_window=match_window,
+        match_n_bins=match_n_bins, match_within=match_within, random_state=random_state,
+    )
+    # dedup to one DTG per (session, decision, offset) — DTG doesn't depend on cluster
+    dec = matched[["subject_ID", "session_name", "decision_id", "category", "offset", match_var]].drop_duplicates(
+        ["session_name", "decision_id", "offset"]
+    )
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.axvline(0, color="k", ls="--", alpha=0.5)
+    for cat in categories:
+        sub = dec[dec.category == cat]
+        if sub.empty:
+            continue
+        per_subj = sub.groupby(["subject_ID", "offset"])[match_var].mean().unstack(level=0)
+        mean, sem = per_subj.mean(axis=1), per_subj.sem(axis=1)
+        ax.plot(mean.index, mean.values, color=colors.get(cat, "k"), label=cat, lw=2)
+        ax.fill_between(mean.index, mean.values - sem.values, mean.values + sem.values, color=colors.get(cat, "k"), alpha=0.2)
+    if window is not None:
+        ax.set_xlim(*window)
+    ax.set_xlabel("offset from decision arrival (s)")
+    ax.set_ylabel(f"{match_var}\n(mean ± SEM across subjects)")
+    ax.set_title(f"match={match}", fontsize=9)
+    ax.legend(fontsize=8, frameon=False)
