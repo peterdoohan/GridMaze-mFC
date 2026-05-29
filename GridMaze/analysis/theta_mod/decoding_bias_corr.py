@@ -13,8 +13,10 @@ per-sample biases coordinated? Differs from v1 in three ways:
   - regularisation strength is selected per outer LOO fold by a 5-split inner
     CV reg search, independent per decoder.
 
-Place- and distance-tuned neurons are disjoint sets from the neGLM
-variance-explained pipeline, so the two decoders are independent.
+Place- and distance-tuned neurons are disjoint sets: each cell is assigned to
+the pool of its dominant (larger, positive) neGLM CPD, so the two decoders are
+independent. A cell tuned to both is routed to its stronger variable rather than
+discarded, so more cells are usable than a strict exclude-both criterion.
 """
 
 # %% Imports
@@ -36,7 +38,7 @@ from GridMaze.analysis.core import get_sessions as gs
 from GridMaze.analysis.core import get_clusters as gc
 from GridMaze.analysis.place_direction import future_decoding as fd
 from GridMaze.analysis.neGLM import load_model_sets as lms
-from GridMaze.analysis.neGLM import variance_explained as ve
+from GridMaze.analysis.neGLM import variance_explained_null as ve
 
 # %% Global Variables
 from GridMaze.paths import EXPERIMENT_INFO_PATH, RESULTS_PATH
@@ -105,14 +107,13 @@ def plot_decoding_error_corr(
             hd_rad = np.deg2rad(sdf.head_direction.values)
             covariates.append(np.sin(hd_rad))
             covariates.append(np.cos(hd_rad))
-        r_subj = _one_corr(sdf, corr_fn, covariates if covariates else None)
-        if r_subj is None or not np.isfinite(r_subj):
+        res = _one_corr(sdf, corr_fn, covariates if covariates else None)
+        if res is None or not np.isfinite(res[0]):
             continue
-        subject_corrs.append((subject_ID, r_subj))
+        subject_corrs.append((subject_ID, res[0], res[1]))
 
-    _, corrs = zip(*subject_corrs)
+    _, corrs, _ = zip(*subject_corrs)
     corrs = np.array(corrs)
-    print(corrs)
 
     if ax is None:
         _, ax = plt.subplots(1, 1, figsize=(0.5, 2))
@@ -149,6 +150,9 @@ def plot_decoding_error_corr(
     ax.set_ylim(top=ymax)
 
     if print_stats:
+        print(f"per-subject {corr_method} corr (place ↔ distance, signed):")
+        for subject_ID, r_subj, p_subj in subject_corrs:
+            print(f"  {subject_ID}: r={r_subj:+.3f}, p={p_subj:.4f}")
         t, p = ttest_1samp(corrs, 0, alternative="greater")
         print(f"mean={corrs.mean():.3f}, sem={corrs.std()/np.sqrt(len(corrs)):.3f}, t={t:.3f}, p={p:.4f}")
 
@@ -170,8 +174,8 @@ def _one_corr(sdf, corr_fn, covariates=None):
         e_dist = e_dist[valid]
     if len(e_loc) < 3:
         return None
-    r = corr_fn(e_loc, e_dist)[0]
-    return float(r) if np.isfinite(r) else None
+    r, p = corr_fn(e_loc, e_dist)[:2]
+    return (float(r), float(p)) if np.isfinite(r) else None
 
 
 def _residualise(y, x):
@@ -221,16 +225,16 @@ def get_decoding_error_corr_df(
     per-session parameter overrides (envelope, mincount, sum_spike_window,
     multi_bin_K, etc.).
     """
-    if save_label is not None:
-        tests_dir = RESULTS_DIR / "tests"
-        tests_dir.mkdir(parents=True, exist_ok=True)
-        save_path = tests_dir / f"{save_label}.parquet"
-    else:
-        save_path = RESULTS_DIR / "decoding_error_corr_df.parquet"
-    if save_path.exists() and not save:
-        if verbose:
-            print(f"Loading cached results from {save_path} ...")
-        return pd.read_parquet(save_path)
+    # if save_label is not None:
+    #     tests_dir = RESULTS_DIR / "tests"
+    #     tests_dir.mkdir(parents=True, exist_ok=True)
+    #     save_path = tests_dir / f"{save_label}.parquet"
+    # else:
+    #     save_path = RESULTS_DIR / "decoding_error_corr_df.parquet"
+    # if save_path.exists() and not save:
+    #     if verbose:
+    #         print(f"Loading cached results from {save_path} ...")
+    #     return pd.read_parquet(save_path)
 
     distance_tuned, place_tuned = get_tuned_neurons()
 
@@ -278,11 +282,11 @@ def get_decoding_error_corr_df(
     if not results_dfs:
         return pd.DataFrame()
     results_df = pd.concat(results_dfs, axis=0, ignore_index=True)
-    if save:
-        save_path.parent.mkdir(parents=True, exist_ok=True)
-        results_df.to_parquet(save_path)
-        if verbose:
-            print(f"Saved results to {save_path}.")
+    # if save:
+    #     save_path.parent.mkdir(parents=True, exist_ok=True)
+    #     results_df.to_parquet(save_path)
+    #     if verbose:
+    #         print(f"Saved results to {save_path}.")
     return results_df
 
 
@@ -294,7 +298,7 @@ def get_session_decoding_error_corr_df(
     distance_tuned=None,
     place_tuned=None,
     envelope=1,
-    resolution=0.2,
+    resolution=0.1,
     max_steps_to_goal=16,
     min_rate=0.5,
     min_steps=1,
@@ -801,27 +805,37 @@ def _multi_bin_concat(spikes, trial, K):
     return X_concat, valid
 
 
-# %% tuned neuron selection (duplicated from v1 so this file stands alone)
+# %% tuned neuron selection (dominant-CPD assignment; this file stands alone)
 
 
-def get_tuned_neurons():
-    """Cluster IDs of neurons selectively tuned (via neGLM variance-explained)
-    to distance-to-goal or place-direction but not both.
+def get_tuned_neurons(r2_thres=0.05):
+    """Cluster IDs split into disjoint distance-to-goal and place-direction pools
+    by dominant neGLM CPD (contribution to prediction).
+
+    Per cluster, the `variance_explained_multiunit` model set gives a continuous
+    CPD (%) for distance-to-goal and for place-direction, averaged over each
+    cluster's (maze, day) appearances (`ve.get_cpd_df`, full-model R² floor
+    `r2_thres`). Each cluster is then assigned to the pool of its LARGER CPD,
+    provided that CPD is positive:
+      - distance pool = distance-CPD > 0 AND distance-CPD > place-CPD
+      - place pool    = place-CPD    > 0 AND place-CPD    > distance-CPD
+    The two `>` comparisons are mutually exclusive, so the pools are disjoint by
+    construction (asserted below) and the two decoders stay independent. A cluster
+    tuned to both still goes to its dominant variable; it is dropped only if its
+    larger CPD is ≤ 0 (untuned to both) or the two CPDs tie exactly. Doubly-tuned
+    cells are therefore routed to their stronger pool rather than discarded, so
+    more cells are usable than the strict exclude-both criterion.
     """
-    feature_tuned_df = ve.get_feature_tuned_df(
+    cpd_df = ve.get_cpd_df(
         lms.load_model_set_cv_scores("variance_explained_multiunit"),
-        reduced_models=["remove_distance_to_goal", "remove_place_direction"],
+        r2_thres=r2_thres,
     )
-    distance_tuned = (
-        feature_tuned_df[feature_tuned_df.distance_to_goal & ~feature_tuned_df.place_direction]
-        .index.get_level_values(1)
-        .values
-    )
-    place_tuned = (
-        feature_tuned_df[~feature_tuned_df.distance_to_goal & feature_tuned_df.place_direction]
-        .index.get_level_values(1)
-        .values
-    )
+    cpd_scores = cpd_df[["distance_to_goal", "place_direction"]].groupby(level="cluster_unique_ID").mean()
+    d = cpd_scores["distance_to_goal"]
+    p = cpd_scores["place_direction"]
+    distance_tuned = cpd_scores.index[(d > 0) & (d > p)].to_numpy()
+    place_tuned = cpd_scores.index[(p > 0) & (p > d)].to_numpy()
+    assert not (set(distance_tuned) & set(place_tuned)), "distance/place pools overlap"
     return distance_tuned, place_tuned
 
 
