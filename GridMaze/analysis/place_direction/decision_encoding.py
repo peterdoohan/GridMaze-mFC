@@ -669,6 +669,8 @@ def aggregate_to_d2(
     match_repeats=20,
     match_within="session_name",
     category_map=None,
+    max_decision_dtg=None,
+    plot_dtg_heatmaps=False,
     random_state=0,
 ):
     """Aggregate sample-level df → unique Poisson D² per variable, optionally after
@@ -701,13 +703,37 @@ def aggregate_to_d2(
     per-session (hence per-cell) imbalance. Set `match_within=None` to match across the whole
     df instead (decisions are disambiguated by session so ids can't collide).
 
+    `max_decision_dtg` (optional) restricts to decisions whose distance-to-goal at the
+    decision bin (offset 0) is <= the threshold, applied before matching/pooling — i.e. only
+    consider decisions made within that distance of the goal.
+
+    `plot_dtg_heatmaps` (side-effect, default off) draws a raw|matched × category grid of
+    DTG-distribution-vs-offset heatmaps (with the mean DTG line overlaid) over
+    `match_categories`, showing what matching did to the full peri-decision DTG distribution.
+
     Output: long-form [cluster_unique_ID, category, offset, variable, d2, n_bins, n_decisions]
     plus per-cluster metadata (subject_ID, session_name, maze_name, day_on_maze) where present.
     """
     if samples_df.empty:
-        return pd.DataFrame(columns=_D2_COLS)
+        return pd.DataFrame(columns=_D2_COLS + _META_COLS)
     if category_map:
         samples_df = samples_df.assign(category=samples_df["category"].replace(category_map))
+    samples_df = _filter_decisions_by_dtg(samples_df, max_decision_dtg)
+    if samples_df.empty:
+        return pd.DataFrame(columns=_D2_COLS + _META_COLS)
+    if plot_dtg_heatmaps:
+        plot_dtg_heatmap(
+            samples_df,
+            categories=(
+                tuple(match_categories) if match_categories is not None else tuple(sorted(samples_df.category.unique()))
+            ),
+            match=match,
+            match_var=match_var,
+            match_window=match_window,
+            match_n_bins=match_n_bins,
+            match_within=match_within,
+            random_state=random_state,
+        )
     if match is None:
         result = _aggregate_core(samples_df)
     else:
@@ -734,9 +760,11 @@ def aggregate_to_d2(
 def _attach_cluster_metadata(result, samples_df):
     """Join per-cluster metadata (subject_ID, session_name, maze_name, day_on_maze) onto the
     aggregated D² df. Each cluster_unique_ID maps to exactly one session/subject, so the
-    lookup is well-defined. Needed by the cross-subject plot/stats (which group by subject_ID)."""
+    lookup is well-defined. Needed by the cross-subject plot/stats (which group by subject_ID).
+    The merge runs even on an empty `result` so the metadata columns are always present
+    (an empty matched result then still carries subject_ID etc., not just _D2_COLS)."""
     meta_cols = [c for c in _META_COLS if c in samples_df.columns]
-    if result.empty or not meta_cols:
+    if not meta_cols:
         return result
     meta = samples_df[["cluster_unique_ID", *meta_cols]].drop_duplicates("cluster_unique_ID")
     return result.merge(meta, on="cluster_unique_ID", how="left")
@@ -1059,6 +1087,20 @@ def plot_decision_encoding(
 # %% DTG matching diagnostics
 
 
+def _filter_decisions_by_dtg(samples_df, max_decision_dtg, dtg_col="distance_to_goal"):
+    """Keep only decisions whose distance-to-goal AT the decision bin (offset 0) is
+    <= `max_decision_dtg`. Filters whole decisions (all their offsets), not individual bins —
+    so "only consider decisions made within X of the goal". Returns `samples_df` unchanged
+    if `max_decision_dtg` is None."""
+    if max_decision_dtg is None:
+        return samples_df
+    at0 = samples_df.loc[
+        np.isclose(samples_df.offset, 0.0, atol=1e-6), ["session_name", "decision_id", dtg_col]
+    ].drop_duplicates(["session_name", "decision_id"])
+    keep = at0.loc[at0[dtg_col] <= max_decision_dtg, ["session_name", "decision_id"]]
+    return samples_df.merge(keep, on=["session_name", "decision_id"], how="inner")
+
+
 def get_matched_samples(
     samples_df,
     match,
@@ -1067,13 +1109,16 @@ def get_matched_samples(
     match_window=(-1, 0),
     match_n_bins=10,
     match_within="session_name",
+    max_decision_dtg=None,
     random_state=0,
 ):
     """Return the subset of `samples_df` whose decisions survive `match` (one representative
     draw — distribution matching is stochastic, mean matching deterministic), applying the
     same per-`match_within` logic as `aggregate_to_d2`. Use to inspect/plot what matching
     does to the DTG distributions. `match=None` returns the (category-filtered) raw samples.
+    `max_decision_dtg` first restricts to decisions made within that distance of the goal.
     """
+    samples_df = _filter_decisions_by_dtg(samples_df, max_decision_dtg)
     if match is None:
         return samples_df if match_categories is None else samples_df[samples_df.category.isin(list(match_categories))]
 
@@ -1104,20 +1149,30 @@ def matching_retention(
     match_window=(-1, 0),
     match_n_bins=10,
     match_within="session_name",
+    max_decision_dtg=None,
     random_state=0,
     verbose=True,
 ):
     """Per-category unique-decision counts before vs after matching, with % retained.
-    Quantifies how much data each matching procedure removes."""
+    Quantifies how much data each matching procedure removes. `max_decision_dtg` first
+    restricts to decisions made within that distance of the goal (counted in both n_raw
+    and n_matched)."""
 
     def _ndecisions(df):
         uid = df.session_name.astype(str) + "||" + df.decision_id.astype(str)
         return uid.groupby(df.category.values).nunique()
 
-    raw = samples_df[samples_df.category.isin(list(match_categories))]
+    sdf = _filter_decisions_by_dtg(samples_df, max_decision_dtg)
+    raw = sdf[sdf.category.isin(list(match_categories))]
     matched = get_matched_samples(
-        samples_df, match, match_categories=match_categories, match_var=match_var,
-        match_window=match_window, match_n_bins=match_n_bins, match_within=match_within, random_state=random_state,
+        sdf,
+        match,
+        match_categories=match_categories,
+        match_var=match_var,
+        match_window=match_window,
+        match_n_bins=match_n_bins,
+        match_within=match_within,
+        random_state=random_state,
     )
     out = pd.DataFrame({"n_raw": _ndecisions(raw), "n_matched": _ndecisions(matched)}).fillna(0).astype(int)
     out["pct_kept"] = (100 * out.n_matched / out.n_raw.replace(0, np.nan)).round(1)
@@ -1135,6 +1190,7 @@ def plot_dtg_distribution(
     match_window=(-1, 0),
     match_n_bins=10,
     match_within="session_name",
+    max_decision_dtg=None,
     random_state=0,
     n_hist_bins=30,
     colors=None,
@@ -1149,8 +1205,15 @@ def plot_dtg_distribution(
     if colors is None:
         colors = {"agree": "grey", "chose_structure": "blueviolet", "chose_habit": "hotpink", "disagree": "teal"}
     matched = get_matched_samples(
-        samples_df, match, match_categories=categories, match_var=match_var, match_window=match_window,
-        match_n_bins=match_n_bins, match_within=match_within, random_state=random_state,
+        samples_df,
+        match,
+        match_categories=categories,
+        match_var=match_var,
+        match_window=match_window,
+        match_n_bins=match_n_bins,
+        match_within=match_within,
+        max_decision_dtg=max_decision_dtg,
+        random_state=random_state,
     )
     # one key per (session, decision) so clusters don't multiply-count and ids don't collide
     if match_window == "decision":
@@ -1168,7 +1231,8 @@ def plot_dtg_distribution(
     ax.set_xlabel(f"{match_var} ({'at decision' if match_window == 'decision' else match_window})")
     ax.set_ylabel("density")
     ax.set_title(f"match={match}", fontsize=9)
-    ax.legend(fontsize=8, frameon=False)
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(fontsize=8, frameon=False)
 
 
 def plot_dtg_by_offset(
@@ -1179,6 +1243,7 @@ def plot_dtg_by_offset(
     match_window=(-1, 0),
     match_n_bins=10,
     match_within="session_name",
+    max_decision_dtg=None,
     random_state=0,
     window=(-1.5, 1.5),
     colors=None,
@@ -1193,8 +1258,15 @@ def plot_dtg_by_offset(
     if colors is None:
         colors = {"agree": "grey", "chose_structure": "blueviolet", "chose_habit": "hotpink", "disagree": "teal"}
     matched = get_matched_samples(
-        samples_df, match, match_categories=categories, match_var=match_var, match_window=match_window,
-        match_n_bins=match_n_bins, match_within=match_within, random_state=random_state,
+        samples_df,
+        match,
+        match_categories=categories,
+        match_var=match_var,
+        match_window=match_window,
+        match_n_bins=match_n_bins,
+        match_within=match_within,
+        max_decision_dtg=max_decision_dtg,
+        random_state=random_state,
     )
     # dedup to one DTG per (session, decision, offset) — DTG doesn't depend on cluster
     dec = matched[["subject_ID", "session_name", "decision_id", "category", "offset", match_var]].drop_duplicates(
@@ -1209,10 +1281,181 @@ def plot_dtg_by_offset(
         per_subj = sub.groupby(["subject_ID", "offset"])[match_var].mean().unstack(level=0)
         mean, sem = per_subj.mean(axis=1), per_subj.sem(axis=1)
         ax.plot(mean.index, mean.values, color=colors.get(cat, "k"), label=cat, lw=2)
-        ax.fill_between(mean.index, mean.values - sem.values, mean.values + sem.values, color=colors.get(cat, "k"), alpha=0.2)
+        ax.fill_between(
+            mean.index, mean.values - sem.values, mean.values + sem.values, color=colors.get(cat, "k"), alpha=0.2
+        )
     if window is not None:
         ax.set_xlim(*window)
     ax.set_xlabel("offset from decision arrival (s)")
     ax.set_ylabel(f"{match_var}\n(mean ± SEM across subjects)")
     ax.set_title(f"match={match}", fontsize=9)
-    ax.legend(fontsize=8, frameon=False)
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(fontsize=8, frameon=False)
+
+
+def _dtg_heatmap_matrix(sub, category, dtg_edges, offsets):
+    """Column-normalised P(DTG bin | offset) matrix [n_bins × n_offsets] and the mean DTG per
+    offset for one category, from a (matched) samples subset. Deduped to one DTG per
+    (session, decision, offset) so clusters don't multiply-count."""
+    d = sub.loc[
+        sub.category == category, ["session_name", "decision_id", "offset", "distance_to_goal"]
+    ].drop_duplicates(["session_name", "decision_id", "offset"])
+    n_bins = len(dtg_edges) - 1
+    mat = np.full((n_bins, len(offsets)), np.nan)
+    mean_line = np.full(len(offsets), np.nan)
+    for j, off in enumerate(offsets):
+        vals = d.loc[np.isclose(d.offset, off, atol=1e-6), "distance_to_goal"].dropna().values
+        if len(vals) == 0:
+            continue
+        counts, _ = np.histogram(vals, bins=dtg_edges)
+        if counts.sum() > 0:
+            mat[:, j] = counts / counts.sum()  # P(DTG bin | offset)
+            mean_line[j] = vals.mean()
+    return mat, mean_line
+
+
+def plot_dtg_heatmap(
+    samples_df,
+    categories=("chose_structure", "chose_habit"),
+    match=None,
+    match_var="distance_to_goal",
+    match_window=(-1, 0),
+    match_n_bins=10,
+    match_within="session_name",
+    max_decision_dtg=None,
+    random_state=0,
+    n_dtg_bins=10,
+    dtg_max=None,
+    window=(-1.5, 1.5),
+    overlay_mean=True,
+    cmap="magma",
+    axes=None,
+):
+    """Peri-decision distance-to-goal distribution as a heatmap: rows = categories,
+    columns = raw | matched, color = P(DTG bin | offset) in ~`n_dtg_bins` coarse DTG bins,
+    with the mean DTG line overlaid. Subsumes the histogram (one column of this) and the
+    mean-vs-offset line (the overlaid line). Shared colour scale across panels.
+    """
+    cats = list(categories)
+    conditions = [("raw", None)] if match is None else [("raw", None), (f"matched ({match})", match)]
+    subs = {
+        lbl: get_matched_samples(
+            samples_df,
+            m,
+            match_categories=cats,
+            match_var=match_var,
+            match_window=match_window,
+            match_n_bins=match_n_bins,
+            match_within=match_within,
+            max_decision_dtg=max_decision_dtg,
+            random_state=random_state,
+        )
+        for lbl, m in conditions
+    }
+    raw = subs[conditions[0][0]]
+    if dtg_max is None:
+        dtg_max = float(np.nanpercentile(raw["distance_to_goal"].values, 99)) if len(raw) else 1.0
+    dtg_edges = np.linspace(0, dtg_max, n_dtg_bins + 1)
+    dtg_centers = 0.5 * (dtg_edges[:-1] + dtg_edges[1:])
+    off_all = raw["offset"]
+    offsets = np.sort((off_all[off_all.between(*window)] if window else off_all).unique())
+
+    mats, means = {}, {}
+    for lbl, _ in conditions:
+        for cat in cats:
+            mats[(lbl, cat)], means[(lbl, cat)] = _dtg_heatmap_matrix(subs[lbl], cat, dtg_edges, offsets)
+    finite = [np.nanmax(m) for m in mats.values() if np.isfinite(m).any()]
+    vmax = max(finite) if finite else 1.0
+
+    if axes is None:
+        fig, axes = plt.subplots(
+            len(cats),
+            len(conditions),
+            figsize=(4.2 * len(conditions), 2.6 * len(cats)),
+            squeeze=False,
+            sharex=True,
+            sharey=True,
+        )
+    else:
+        axes = np.atleast_2d(axes)
+        fig = axes.flat[0].figure
+    im = None
+    for i, cat in enumerate(cats):
+        for j, (lbl, _) in enumerate(conditions):
+            ax = axes[i][j]
+            im = ax.pcolormesh(offsets, dtg_centers, mats[(lbl, cat)], cmap=cmap, vmin=0, vmax=vmax, shading="nearest")
+            if overlay_mean:
+                ax.plot(offsets, means[(lbl, cat)], color="cyan", lw=1.5)
+            ax.axvline(0, color="w", ls="--", alpha=0.6)
+            if i == 0:
+                ax.set_title(lbl, fontsize=9)
+            if j == 0:
+                ax.set_ylabel(f"{cat}\n{match_var}")
+            if i == len(cats) - 1:
+                ax.set_xlabel("offset from decision (s)")
+    if im is not None:
+        fig.colorbar(im, ax=axes, shrink=0.85, label="P(DTG | offset)")
+    return fig
+
+
+_REPORT_COMPARISONS = (
+    {"categories": ("chose_structure", "chose_habit"), "category_map": None},
+    {"categories": ("agree", "disagree"), "category_map": {"chose_structure": "disagree", "chose_habit": "disagree"}},
+)
+
+
+def plot_decision_encoding_report(
+    samples_df,
+    match="mean",
+    match_window=(-0.5, 0.5),
+    comparisons=_REPORT_COMPARISONS,
+    variables=("place_direction", "distance_to_goal"),
+    match_var="distance_to_goal",
+    match_n_bins=5,
+    match_repeats=10,
+    match_within="session_name",
+    max_decision_dtg=None,
+    random_state=0,
+):
+    """Full diagnostic + D² report per comparison (default: chose_structure-vs-chose_habit
+    and agree-vs-disagree). For each comparison this prints matching retention, draws the
+    raw|matched DTG-distribution and DTG-vs-offset diagnostics (via `aggregate_to_d2` flags),
+    and the D² curves for each variable. `max_decision_dtg` restricts to decisions made within
+    that distance of the goal. Returns {label: d2_df}.
+    """
+    results = {}
+    for comp in comparisons:
+        cats = tuple(comp["categories"])
+        cmap = comp.get("category_map")
+        # apply category_map once here, then pass the merged df everywhere (category_map=None)
+        cdf = samples_df.assign(category=samples_df["category"].replace(cmap)) if cmap else samples_df
+        label = " vs ".join(cats)
+        print(f"\n===== {label}  (match={match}, window={match_window}) =====")
+        matching_retention(
+            cdf,
+            match=match,
+            match_categories=cats,
+            match_var=match_var,
+            match_window=match_window,
+            match_n_bins=match_n_bins,
+            match_within=match_within,
+            max_decision_dtg=max_decision_dtg,
+            random_state=random_state,
+        )
+        d2 = aggregate_to_d2(
+            cdf,
+            match=match,
+            match_categories=cats,
+            match_var=match_var,
+            match_window=match_window,
+            match_n_bins=match_n_bins,
+            match_repeats=match_repeats,
+            match_within=match_within,
+            max_decision_dtg=max_decision_dtg,
+            random_state=random_state,
+            plot_dtg_heatmaps=True,
+        )
+        for var in variables:
+            plot_decision_encoding(d2, variable=var, categories=cats)
+        results[label] = d2
+    return results
