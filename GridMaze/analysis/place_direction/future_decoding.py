@@ -7,13 +7,15 @@ Can we decode the future position/place-direction of the animal from neural avti
 # %% Imports
 import json
 import copy
+from itertools import combinations
 import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
 import matplotlib.pyplot as plt
+from matplotlib import colors as mcolors
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
-from scipy.stats import ttest_1samp
+from scipy.stats import ttest_1samp, ttest_rel
 from statsmodels.stats.multitest import multipletests
 
 from GridMaze.analysis.core import get_sessions as gs
@@ -541,3 +543,293 @@ def get_decision_points(
         return {f"{label}_{dir_}" for label, dir_ in decision_points}
     else:
         raise ValueError(f"Unknown return_as type: {return_as}. Must be 'tuples' or 'strings'.")
+
+
+# %% Decision-conditioned future decoding
+# Is FUTURE place-direction decoding stronger when the animal is making a
+# particular *kind* of decision? Each decision point is labelled by how the
+# structure and habit strategies compare (agree / chose_structure / chose_habit /
+# chose_neither) using `lfp.theta_decisions.get_session_decision_times`. The
+# per-sample decoding summary and the decision categories share the navigation
+# clock (`time`) and numeric `trial`, so we tag each decoding sample with the
+# nearest decision (same session + trial) and contrast chance-normalised future
+# decoding across categories. Reuses the cached decoding summary -- no
+# re-decoding required.
+
+
+def get_decision_categories_df(
+    subjects="all",
+    maze_names=["maze_1", "maze_2"],
+    days_on_maze="late",
+    decision_points_only=True,
+    save=False,
+    verbose=False,
+):
+    """
+    Tidy cross-session df of decision points with a strategy-comparison
+    `category` per decision (agree / chose_structure / chose_habit /
+    chose_neither), carrying absolute nav-clock `time` and numeric `trial` so it
+    can be merged onto per-sample dfs (e.g. the decoding summary). Thin wrapper
+    over `theta_decisions.get_session_decision_times` looped across sessions.
+
+    Cached at `RESULTS_DIR/decision_categories.parquet`; loaded from disk when it
+    exists and `save=False`, otherwise (re)built and saved if `save=True`.
+    Decision-side loading is light (navigation_df + trials_df only).
+    """
+    from GridMaze.analysis.lfp import theta_decisions as td  # lazy: avoid heavy import at module load
+
+    save_path = RESULTS_DIR / "decision_categories.parquet"
+    if save_path.exists() and not save:
+        if verbose:
+            print(f"Loading existing decision categories from {save_path}")
+        return pd.read_parquet(save_path)
+
+    keep = ["subject_ID", "maze_name", "day_on_maze", "trial", "time", "location", "action", "category"]
+    subject_IDs = SUBJECT_IDS if subjects == "all" else subjects
+    rows = []
+    for subject in subject_IDs:
+        for maze in maze_names:
+            if verbose:
+                print(f"processing {subject} / {maze}")
+            sessions = gs.get_maze_sessions(
+                subject_IDs=[subject],
+                maze_names=[maze],
+                days_on_maze=days_on_maze,
+                with_data=["navigation_df", "trials_df"],
+                must_have_data=True,
+            )
+            for session in sessions:
+                dd = td.get_session_decision_times(session, decision_points_only=decision_points_only)
+                if dd is not None and not dd.empty:
+                    rows.append(dd[keep])
+    decisions_df = pd.concat(rows, ignore_index=True)
+    if save:
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        if verbose:
+            print(f"Saving decision categories to {save_path}")
+        decisions_df.to_parquet(save_path)
+    return decisions_df
+
+
+def _tag_samples_with_decisions(summary_df, decisions_df, mode="future", tol=0.4, min_offset=1, max_offset=None):
+    """
+    Flatten the decoding summary to one row per (sample, offset, fold) for the
+    given `mode` and attach the `category` of the nearest decision in the same
+    session + trial within `tol` seconds (`merge_asof` on the shared nav clock).
+    Samples with no decision within `tol` are dropped. Adds `chance_norm`
+    (= spatial_spikes - spatial accuracy: the spike-driven decoding boost above
+    the current-place baseline).
+
+    NOTE: `trial_unique_ID` is formatted differently across the two dfs
+    (`..._trial6` vs `..._trial6.0`), so the within-session match keys on the
+    numeric `trial` column instead.
+    """
+    flat = pd.DataFrame(
+        {
+            "subject_ID": summary_df[("subject_ID", "")].values,
+            "maze_name": summary_df[("maze_name", "")].values,
+            "day_on_maze": summary_df[("day_on_maze", "")].values,
+            "trial": summary_df[("trial", "")].values.astype(float),
+            "time": summary_df[("time", "")].values.astype(float),
+            "mode": summary_df[("mode", "")].values,
+            "offset": summary_df[("offset", "")].values.astype(int),
+            "acc_spikes": summary_df[("accuracy", "spatial_spikes")].values.astype(float),
+            "acc_spatial": summary_df[("accuracy", "spatial")].values.astype(float),
+        }
+    )
+    flat = flat[flat["mode"] == mode]
+    if min_offset is not None:
+        flat = flat[flat["offset"] >= min_offset]
+    if max_offset is not None:
+        flat = flat[flat["offset"] <= max_offset]
+
+    sess_keys = ["subject_ID", "maze_name", "day_on_maze"]
+    dec = decisions_df.copy()
+    dec["trial"] = dec["trial"].astype(float)
+    parts = []
+    for key, g in flat.groupby(sess_keys, sort=False):
+        dg = dec
+        for k, v in zip(sess_keys, key):
+            dg = dg[dg[k] == v]
+        if dg.empty:
+            continue
+        g = g.sort_values("time")
+        dg = dg.sort_values("time")[["trial", "time", "category"]].rename(columns={"time": "decision_time"})
+        merged = pd.merge_asof(
+            g, dg, left_on="time", right_on="decision_time", by="trial", direction="nearest", tolerance=tol
+        )
+        parts.append(merged)
+    tagged = pd.concat(parts, ignore_index=True)
+    tagged = tagged[tagged["category"].notna()].copy()
+    tagged["chance_norm"] = tagged["acc_spikes"] - tagged["acc_spatial"]
+    return tagged
+
+
+def _offset_pairwise_tests(per_subject_df, categories, alpha=0.05):
+    """
+    For every pair of `categories`, a paired (across-subject) t-test of
+    chance-normalised future decoding at each offset, FDR-corrected (BH) across
+    offsets within the pair. Input is the per-(subject, category, offset) df.
+    Returns tidy: category_a, category_b, offset, t, p_raw, p_fdr, n_subjects,
+    significant.
+    """
+    rows = []
+    for a, b in combinations(categories, 2):
+        offs, ts, ps_raw, ns = [], [], [], []
+        for off in sorted(per_subject_df.offset.unique()):
+            piv = per_subject_df[per_subject_df.offset == off].pivot_table(
+                index="subject_ID", columns="category", values="chance_norm"
+            )
+            if a not in piv.columns or b not in piv.columns:
+                continue
+            paired = piv[[a, b]].dropna()
+            if len(paired) < 2:
+                continue
+            t, p = ttest_rel(paired[a], paired[b])
+            offs.append(off)
+            ts.append(float(t))
+            ps_raw.append(float(p))
+            ns.append(len(paired))
+        if not ps_raw:
+            continue
+        p_fdr = multipletests(ps_raw, method="fdr_bh")[1]
+        for off, t, p, pf, n in zip(offs, ts, ps_raw, p_fdr, ns):
+            rows.append(
+                {
+                    "category_a": a,
+                    "category_b": b,
+                    "offset": int(off),
+                    "t": t,
+                    "p_raw": p,
+                    "p_fdr": float(pf),
+                    "n_subjects": int(n),
+                    "significant": bool(pf < alpha),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def plot_future_decoding_by_decision(
+    summary_df=None,
+    decisions_df=None,
+    categories=("agree", "chose_structure", "chose_habit"),
+    mode="future",
+    tol=0.4,
+    min_offset=1,
+    max_offset=None,
+    category_map=None,
+    show_stats=True,
+    alpha=0.05,
+    colors=None,
+    ax=None,
+    verbose=False,
+):
+    """
+    Chance-normalised FUTURE decoding (spatial_spikes - spatial accuracy) split
+    by the strategy-comparison category of the decision each sample sits at, as a
+    function of how many steps ahead are decoded. Per-subject mean across samples
+    first, then mean ± SE across subjects, one line per category. x-axis is in
+    towers (= decoding offset in steps / 2), matching `plot_future_decoding_summary`.
+
+    Each decoding sample is tagged with the nearest decision in the same session
+    + trial within `tol` s (see `_tag_samples_with_decisions`); only samples at a
+    decision contribute. `summary_df` defaults to `get_place_decoding_summary()`
+    and `decisions_df` to `get_decision_categories_df()` (both cached). Pass
+    `mode="past"` to condition past decoding on the same decisions.
+
+    `category_map` optionally merges categories before aggregation, e.g.
+    {"chose_structure": "disagree", "chose_habit": "disagree"} to contrast
+    agree vs disagree -- reference the merged labels in `categories` then.
+
+    `colors` may be a dict {category: color} or a list aligned to `categories`;
+    if None, sensible defaults are used.
+
+    With `show_stats=True`, for every pair of `categories` a paired across-subject
+    t-test is run at each offset (FDR-corrected across offsets) and significant
+    offsets are drawn as coloured segments above the traces (one row per pair).
+
+    Returns the pairwise stats df if `show_stats=True`, else None.
+    """
+    if summary_df is None:
+        summary_df = get_place_decoding_summary(verbose=verbose)
+        if isinstance(summary_df, tuple):  # (df, failed_sessions) when freshly computed
+            summary_df = summary_df[0]
+    if decisions_df is None:
+        decisions_df = get_decision_categories_df(verbose=verbose)
+    tagged = _tag_samples_with_decisions(
+        summary_df, decisions_df, mode=mode, tol=tol, min_offset=min_offset, max_offset=max_offset
+    )
+    if category_map:
+        tagged["category"] = tagged["category"].replace(category_map)
+    if tagged.empty:
+        raise ValueError("No decoding samples fell within `tol` of a decision -- check `mode`/`tol`/`decisions_df`.")
+    if verbose:
+        print(f"tagged samples by category:\n{tagged.groupby('category').size()}")
+
+    # per-subject mean per (category, offset)
+    per_subject = (
+        tagged.groupby(["subject_ID", "category", "offset"])["chance_norm"].mean().reset_index()
+    )
+
+    # colours
+    default_colors = {
+        "agree": "k",
+        "chose_structure": "darkgreen",
+        "chose_habit": "blueviolet",
+        "disagree": "hotpink",
+        "chose_neither": "grey",
+    }
+    if isinstance(colors, dict):
+        cmap = colors
+    elif colors is not None:
+        cmap = dict(zip(categories, colors))
+    else:
+        cycle = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+        cmap = {c: default_colors.get(c, cycle[i % len(cycle)]) for i, c in enumerate(categories)}
+
+    if ax is None:
+        _, ax = plt.subplots(1, 1, figsize=(5, 2.5))
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.axhline(0, color="k", linestyle="--", alpha=0.5)
+    ax.set_xlabel("steps in future (towers)")
+    ax.set_ylabel("future decoding acc. \n (chance normalised)")
+
+    # mean ± SE across subjects, one line per category
+    for cat in [c for c in categories if c in per_subject.category.unique()]:
+        agg = per_subject[per_subject.category == cat].groupby("offset")["chance_norm"].agg(["mean", "sem"])
+        x = agg.index.values / 2  # steps -> towers
+        ax.plot(x, agg["mean"].values, color=cmap.get(cat, "k"), lw=2, label=cat)
+        ax.fill_between(
+            x, agg["mean"].values - agg["sem"].values, agg["mean"].values + agg["sem"].values,
+            color=cmap.get(cat, "k"), alpha=0.2, linewidth=0,
+        )
+    ax.legend(fontsize=7)
+
+    if not show_stats:
+        return None
+
+    # pairwise significance overlay (one row per category pair)
+    stats_df = _offset_pairwise_tests(per_subject, categories, alpha=alpha)
+    category_abbr = {"agree": "A", "chose_structure": "S", "chose_habit": "H", "chose_neither": "N", "disagree": "D"}
+    ymin, ymax = ax.get_ylim()
+    row_h = (ymax - ymin) * 0.05
+    seg_w = 0.4  # towers (offsets are 1 step = 0.5 towers apart)
+    pairs = list(combinations(categories, 2))
+    for i, (a, b) in enumerate(pairs):
+        if a not in cmap or b not in cmap:
+            continue
+        pair_color = tuple(np.mean([mcolors.to_rgb(cmap[a]), mcolors.to_rgb(cmap[b])], axis=0))
+        y = ymax + row_h * (i + 1)
+        sig = stats_df[(stats_df.category_a == a) & (stats_df.category_b == b) & stats_df.significant]
+        for _, row in sig.iterrows():
+            ax.hlines(y, row.offset / 2 - seg_w / 2, row.offset / 2 + seg_w / 2, color=pair_color, lw=3)
+        ax.text(
+            (per_subject.offset.max() / 2) + 0.1, y,
+            f"{category_abbr.get(a, a)}↔{category_abbr.get(b, b)}",
+            va="center", fontsize=7, color=pair_color,
+        )
+    ax.set_ylim(ymin, ymax + row_h * (len(pairs) + 1))
+    return stats_df
+
+
+# %%
