@@ -399,7 +399,7 @@ def regress_traces(
     return coefs_df, pvals_df
 
 
-def plot_regression_betas(coefs_df, pvals_df, predictors=None, alpha=0.05, plot_intercept=False, ax=None, palette=None):
+def plot_regression_betas(coefs_df, pvals_df, predictors=None, alpha=0.05, plot_intercept=False, ax=None, colors=None):
     """
     Mean ± SE beta across subjects per predictor over `time_from_decision`,
     one line per predictor, with FDR-corrected significance markers drawn as
@@ -408,13 +408,19 @@ def plot_regression_betas(coefs_df, pvals_df, predictors=None, alpha=0.05, plot_
 
     `plot_intercept=False` (default) hides the Intercept row; set True to
     include it. Explicit `predictors=[...]` overrides both.
+
+    `colors` is a list of matplotlib colors mapped positionally to `predictors`
+    (mirrors `plot_window_betas`); any predictor beyond the list falls back to
+    black. `colors=None` (default) generates distinct colors via a `plasma_r`
+    palette.
     """
     if predictors is None:
         predictors = list(coefs_df.predictor.unique())
         if not plot_intercept:
             predictors = [p for p in predictors if p != "Intercept"]
-    if not isinstance(palette, dict):
-        palette = dict(zip(predictors, sns.color_palette(palette or "plasma_r", n_colors=len(predictors))))
+    if colors is None:
+        colors = sns.color_palette("plasma_r", n_colors=len(predictors))
+    color_map = {p: (colors[i] if i < len(colors) else "k") for i, p in enumerate(predictors)}
     if ax is None:
         _, ax = plt.subplots(figsize=(6, 4))
     ax.spines[["top", "right"]].set_visible(False)
@@ -423,9 +429,9 @@ def plot_regression_betas(coefs_df, pvals_df, predictors=None, alpha=0.05, plot_
     for pred in predictors:
         sub = coefs_df[coefs_df.predictor == pred]
         agg = sub.groupby("time_from_decision").beta.agg(["mean", "sem"])
-        ax.plot(agg.index, agg["mean"], color=palette[pred], lw=1.5, label=pred)
+        ax.plot(agg.index, agg["mean"], color=color_map[pred], lw=1.5, label=pred)
         ax.fill_between(
-            agg.index, agg["mean"] - agg["sem"], agg["mean"] + agg["sem"], color=palette[pred], alpha=0.2, linewidth=0
+            agg.index, agg["mean"] - agg["sem"], agg["mean"] + agg["sem"], color=color_map[pred], alpha=0.2, linewidth=0
         )
     ax.axhline(0, color="k", lw=0.5)
     ax.axvline(0, color="k", ls="--", alpha=0.3)
@@ -446,12 +452,12 @@ def plot_regression_betas(coefs_df, pvals_df, predictors=None, alpha=0.05, plot_
                 y,
                 row.time_from_decision - seg_w / 2,
                 row.time_from_decision + seg_w / 2,
-                color=palette[pred],
+                color=color_map[pred],
                 lw=3,
             )
         label = pred[:14] + "…" if len(pred) > 14 else pred
         ax.text(
-            times.max() + (times.max() - times.min()) * 0.02, y, label, va="center", fontsize=6, color=palette[pred]
+            times.max() + (times.max() - times.min()) * 0.02, y, label, va="center", fontsize=6, color=color_map[pred]
         )
     ax.set_ylim(ymin, ymax + row_h * (len(predictors) + 1))
     return ax
@@ -570,7 +576,7 @@ def plot_window_betas(
     if ax is None:
         _, ax = plt.subplots(figsize=(1.5, 3))
     ax.spines[["top", "right"]].set_visible(False)
-    ax.axhline(0, color="k", lw=0.5)
+    ax.axhline(0, color="k", ls="--", alpha=0.5)
 
     plot_df = coefs_df[coefs_df.predictor.isin(predictors)]
     sns.stripplot(
@@ -615,10 +621,9 @@ def plot_window_betas(
         pred_max = plot_df[plot_df.predictor == predictor].beta.max()
         ax.text(i, pred_max + offset, sig, ha="center", va="bottom", fontsize=10)
 
-    ax.set_ylabel("beta")
+    ax.set_ylabel("beta (theta power)")
     ax.set_xlabel("")
     plt.setp(ax.get_xticklabels(), rotation=20, ha="right")
-    return ax
 
 
 def test_decision_traces_pairwise(
@@ -690,7 +695,7 @@ def plot_decision_traces(
     alpha=0.05,
     category_map=None,
     ax=None,
-    palette="tab10",
+    colors=None,
 ):
     """
     Cross-subject mean ± SE peri-decision trace of `variable` -- per-subject
@@ -703,8 +708,13 @@ def plot_decision_traces(
     disagreement decisions into one "disagree" condition (unmapped categories,
     e.g. "agree", pass through), so you can contrast decision *type* irrespective
     of which strategy was chosen. Reference the merged labels in `categories`
-    (and in a dict `palette`). Mirrors `category_map` in
+    (and align `colors` to them). Mirrors `category_map` in
     place_direction.decision_encoding.
+
+    `colors` is a list of matplotlib colors mapped positionally to `categories`
+    (mirrors `plot_window_betas`); any category beyond the list falls back to
+    black. `colors=None` (default) generates distinct colors via a `tab10`
+    palette. Pair-significance segment colors blend the two category colors.
 
     If `show_stats=True`, pairwise paired-test significance is overlaid: in
     each `test_step`-wide bin within `test_window`, per-subject mean `variable`
@@ -718,8 +728,10 @@ def plot_decision_traces(
     category_abbr = {"agree": "A", "chose_structure": "S", "chose_habit": "H", "chose_neither": "N", "disagree": "D"}
     if category_map:
         traces_df = traces_df.assign(category=traces_df.category.replace(category_map))
-    if not isinstance(palette, dict):
-        palette = dict(zip(categories, sns.color_palette(palette or "plasma_r", n_colors=len(categories))))
+    cat_list = list(categories)
+    if colors is None:
+        colors = sns.color_palette("tab10", n_colors=len(cat_list))
+    color_map = {c: (colors[i] if i < len(colors) else "k") for i, c in enumerate(cat_list)}
     if ax is None:
         _, ax = plt.subplots(figsize=(5, 3.5))
     ax.spines[["top", "right"]].set_visible(False)
@@ -729,9 +741,9 @@ def plot_decision_traces(
         sub = traces_df[traces_df.category == cat]
         per_subj = sub.groupby(["subject_ID", "time_from_decision"])[variable].mean().unstack("time_from_decision")
         mean, sem = per_subj.mean(axis=0), per_subj.sem(axis=0)
-        ax.plot(mean.index, mean.values, color=palette[cat], lw=1.5, label=cat)
+        ax.plot(mean.index, mean.values, color=color_map[cat], lw=1.5, label=cat)
         ax.fill_between(
-            mean.index, mean.values - sem.values, mean.values + sem.values, color=palette[cat], alpha=0.2, linewidth=0
+            mean.index, mean.values - sem.values, mean.values + sem.values, color=color_map[cat], alpha=0.2, linewidth=0
         )
     ax.axvline(0, color="k", ls="--", alpha=0.3)
     ax.set_xlabel("decision-aligned time (s)")
@@ -756,9 +768,9 @@ def plot_decision_traces(
     row_h = (ymax - ymin) * 0.05
     pairs = list(combinations(categories, 2))
     for i, (a, b) in enumerate(pairs):
-        if a not in palette or b not in palette:
+        if a not in color_map or b not in color_map:
             continue
-        pair_color = tuple(np.mean([mcolors.to_rgb(palette[a]), mcolors.to_rgb(palette[b])], axis=0))
+        pair_color = tuple(np.mean([mcolors.to_rgb(color_map[a]), mcolors.to_rgb(color_map[b])], axis=0))
         y = ymax + row_h * (i + 1)
         sig = stats_df[(stats_df.category_a == a) & (stats_df.category_b == b) & stats_df.significant]
         for _, row in sig.iterrows():
