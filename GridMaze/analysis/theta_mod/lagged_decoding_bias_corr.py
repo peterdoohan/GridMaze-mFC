@@ -26,7 +26,7 @@ other pool's read-out is τ-invariant.
 TAU SIGN CONVENTION (locked; verified against a delayed-copy ground truth + the V3 known-lag test):
   positive τ  = shifted pool DELAYED (spikes moved later → its read-out reflects its EARLIER content).
   τ* > 0      = the shifted pool had to be DELAYED to best align ⇒ it was running ahead ⇒ shifted pool LEADS.
-  For shift_pool="distance":  τ* > 0  ⇒  distance LEADS place;   τ* < 0  ⇒  place leads distance.
+  For condition="distance" (distance shifted, place fixed):  τ* > 0  ⇒  distance LEADS place;   τ* < 0  ⇒  place leads distance.
   decoding_offsets.py uses Δφ = φ_place − φ_dist with Δφ < 0 ⇒ distance leads — the SAME physical
   direction as τ* > 0 here, but the OPPOSITE numeric sign (distance-leads is τ>0 yet Δφ<0).
   Magnitude conversion: |Δφ| = 2π · f_theta · |τ|  (f_theta = 8.5 Hz).
@@ -60,7 +60,7 @@ THETA_FREQ_HZ = 8.5  # for τ ↔ Δφ conversion (matches decoding_offsets)
 TAU_SIGN_CONVENTION = (
     "positive tau = shifted pool DELAYED (spikes moved later -> read-out reflects its EARLIER content); "
     "tau* > 0 => shifted pool had to be DELAYED to align => it was running ahead => shifted pool LEADS the "
-    "fixed pool. For shift_pool='distance', tau* > 0 => distance leads place (note: same direction as "
+    "fixed pool. For condition='distance', tau* > 0 => distance leads place (note: same direction as "
     "decoding_offsets Delta-phi<0, opposite numeric sign)."
 )
 
@@ -186,7 +186,7 @@ def get_session_lagged_corr_df(
     distance_tuned=None,
     place_tuned=None,
     tau_frames_grid=None,
-    shift_pool="distance",
+    conditions=("distance", "place", "both_fwd", "both_back"),
     tau_true_frames=0,
     clamp_to_trial=False,
     resolution=0.05,
@@ -204,26 +204,54 @@ def get_session_lagged_corr_df(
     good_session_chance_mult=2.0,
     verbose=False,
 ):
-    """Per-(sample, τ) place/distance signed-bias df for one session, frozen decoders.
+    """Per-(sample, τ, condition) place/distance signed-bias df for one session.
 
-    Decoders are trained once per LOO-by-trial fold at τ=0; the `shift_pool` pool's
-    test-time spikes are re-binned at each τ and pushed through the frozen decoder,
-    while the other pool's read-out is τ-invariant. Returns long-form (one row per
-    test sample × τ), or None if the session lacks usable data.
+    All `conditions` are computed in ONE pass that shares a single set of frozen
+    (τ=0) decoders, the identical LOO-by-trial outer folds, and the identical inner
+    reg-validation split — so any difference between conditions is the shift
+    manipulation, not CV variance. Each condition applies a (place_shift, dist_shift)
+    recipe to the swept τ:
+        distance  : (0,  τ)   place fixed, distance shifted   → relative lag +τ
+        place     : (τ,  0)   distance fixed, place shifted    → relative lag −τ
+        both_fwd  : (τ,  τ)   both shifted together (forward)  → relative lag  0
+        both_back : (−τ, −τ)  both shifted together (back)     → relative lag  0
+    The co-shift controls hold the relative lag at zero while applying the same
+    behavioural slide, so r_both(τ) is the slide-only baseline. By construction
+    both_fwd(τ) == both_back(−τ) (a free symmetry check). Returns long-form (one row
+    per test sample × τ × condition), or None if the session lacks usable data.
 
-    `tau_true_frames`: known-lag injection (added to the shifted pool's timestamps
-    with the same sign as the swept τ); the recovered r_dist peak should move by
-    ≈ −tau_true_frames. The analysis τ axis remains `tau_frames`.
+    `tau_true_frames`: known-lag injection applied to the DISTANCE pool's timestamps
+    (a known distance-vs-place lag for V3); the recovered r_dist peak should move by
+    ≈ −tau_true_frames while the co-shift baseline stays ~flat. Default 0.
     """
     if multi_bin_K and multi_bin_K > 0:
         raise NotImplementedError("multi_bin_K>0 not supported in the lagged pipeline (default 0).")
-    if shift_pool not in ("distance", "place"):
-        raise ValueError("shift_pool must be 'distance' or 'place' (use get_lagged_corr_df for 'both').")
+    valid_conditions = ("distance", "place", "both_fwd", "both_back")
+    conditions = tuple(conditions)
+    bad = [c for c in conditions if c not in valid_conditions]
+    if bad:
+        raise ValueError(f"unknown condition(s) {bad}; choose from {valid_conditions}")
     if distance_tuned is None or place_tuned is None:
         distance_tuned, place_tuned = dbc.get_tuned_neurons()
     if tau_frames_grid is None:
         tau_frames_grid = np.arange(-14, 15)
     tau_frames_grid = np.asarray(tau_frames_grid, dtype=int)
+
+    # (place_shift, dist_shift) per condition, as a function of the swept τ
+    shift_recipes = {
+        "distance": lambda tf: (0, tf),
+        "place": lambda tf: (tf, 0),
+        "both_fwd": lambda tf: (tf, tf),
+        "both_back": lambda tf: (-tf, -tf),
+    }
+    # every per-pool shift we must re-bin (the grid plus its negation, for both_back)
+    needed_taus = set()
+    for tf in tau_frames_grid.tolist():
+        for cond in conditions:
+            ps, ds = shift_recipes[cond](int(tf))
+            needed_taus.add(ps)
+            needed_taus.add(ds)
+    needed_taus = sorted(needed_taus)
 
     if verbose:
         print(f"{session.name}: building base input (τ=0) ...")
@@ -264,10 +292,6 @@ def get_session_lagged_corr_df(
             print(f"  skipping: {n_place_neurons} place / {n_dist_neurons} distance tuned (min {min_neurons})")
         return None
 
-    spikes0_sqrt = np.sqrt(spikes0[:, keep_units])
-    X_loc0 = spikes0_sqrt[:, loc_mask]
-    X_dist0 = spikes0_sqrt[:, dist_mask]
-
     valid_dist = ~np.isnan(dists_f)
     dists_int = np.where(valid_dist, dists_f, 0).astype(int)
     cond_steps = valid_dist & (dists_int >= min_steps) & (dists_int <= max_steps_to_goal)
@@ -286,148 +310,144 @@ def get_session_lagged_corr_df(
     place_chance = 1.0 / len(np.unique(locs[place_train_pool]))
     dist_chance = 1.0 / len(np.unique(dists_int[dist_train_pool]))
 
-    # ---- pre-compute per-τ shifted-pool feature matrices ----
+    # ---- pre-compute per-τ shifted feature matrices for BOTH pools ----
+    # place pool shifted by τ; distance pool shifted by τ + tau_true_frames (V3 lag).
     session_cuids = set(session.navigation_spike_counts_df.columns.get_level_values(1))
-    pool_cuids = distance_tuned if shift_pool == "distance" else place_tuned
-    shifted_cuids = [c for c in pool_cuids if c in session_cuids]
-    shift_mask = dist_mask if shift_pool == "distance" else loc_mask
+    place_cuids = [c for c in place_tuned if c in session_cuids]
+    dist_cuids = [c for c in distance_tuned if c in session_cuids]
     raw = _load_raw_spikes(session)
     clamp = _trial_span_per_frame(session, raw[2]) if clamp_to_trial else None
 
-    X_shift_by_tau = {}
-    for tf in tau_frames_grid:
-        net = int(tf) + int(tau_true_frames)
-        if net == 0 and not clamp_to_trial:
+    def _shift_matrix(cuids, mask, net_frames):
+        if net_frames == 0 and not clamp_to_trial:
             spikes_tau = spikes0
         else:
             input_df_tau = _input_df_at_tau(
-                session, shifted_cuids, net / FRAME_RATE, raw, clamp, resolution, envelope, max_steps_to_goal
+                session, cuids, net_frames / FRAME_RATE, raw, clamp, resolution, envelope, max_steps_to_goal
             )
             spikes_tau = input_df_tau.spike_count.to_numpy()
-        X_shift_by_tau[int(tf)] = np.sqrt(spikes_tau[:, keep_units])[:, shift_mask]
+        return np.sqrt(spikes_tau[:, keep_units])[:, mask]
 
-    # ---- pool role assignment ----
-    if shift_pool == "distance":
-        X_fix0, fix_labels, fix_train_pool = X_loc0, locs, place_train_pool
-        fix_err_fn, fix_se, fix_def = (
-            dbc._get_trajectory_error_place,
-            "signed_error_place",
-            "all_envelope_defined_place",
-        )
-        shift_labels, shift_train_pool = dists_int, dist_train_pool
-        shift_err_fn, shift_se, shift_def = (
-            dbc._get_trajectory_error_dist,
-            "signed_error_dist",
-            "all_envelope_defined_dist",
-        )
-    else:
-        X_fix0, fix_labels, fix_train_pool = X_dist0, dists_int, dist_train_pool
-        fix_err_fn, fix_se, fix_def = dbc._get_trajectory_error_dist, "signed_error_dist", "all_envelope_defined_dist"
-        shift_labels, shift_train_pool = locs, place_train_pool
-        shift_err_fn, shift_se, shift_def = (
-            dbc._get_trajectory_error_place,
-            "signed_error_place",
-            "all_envelope_defined_place",
-        )
+    X_place_by_tau = {tf: _shift_matrix(place_cuids, loc_mask, tf) for tf in needed_taus}
+    X_dist_by_tau = {tf: _shift_matrix(dist_cuids, dist_mask, tf + int(tau_true_frames)) for tf in needed_taus}
+    # decoders are frozen at τ=0 (place unshifted; distance shifted only by the V3 lag)
+    X_place_train0 = X_place_by_tau[0]
+    X_dist_train0 = X_dist_by_tau[0]
 
     def _tf(scaler, X):
         return scaler.transform(X) if scaler is not None else X
 
-    # ---- LOO over trials with frozen (τ=0) decoders ----
+    # ---- LOO over trials; ONE place + ONE distance decoder per fold (shared) ----
     test_trial_ids, tcounts = np.unique(trial[test_pool], return_counts=True)
     test_trials = test_trial_ids[tcounts >= min_trial_samples]
 
-    accs_fix = []
-    accs_shift_by_tau = {int(tf): [] for tf in tau_frames_grid}
+    place_acc_by_tau = {tf: [] for tf in needed_taus}
+    dist_acc_by_tau = {tf: [] for tf in needed_taus}
     records = []
     for test_trial in test_trials:
-        train_fix = (trial != test_trial) & fix_train_pool
-        train_shift = (trial != test_trial) & shift_train_pool
+        train_place = (trial != test_trial) & place_train_pool
+        train_dist = (trial != test_trial) & dist_train_pool
         test_mask = (trial == test_trial) & test_pool
-        if train_fix.sum() == 0 or train_shift.sum() == 0 or test_mask.sum() == 0:
+        if train_place.sum() == 0 or train_dist.sum() == 0 or test_mask.sum() == 0:
             continue
-        if len(np.unique(fix_labels[train_fix])) < 2 or len(np.unique(shift_labels[train_shift])) < 2:
+        if len(np.unique(locs[train_place])) < 2 or len(np.unique(dists_int[train_dist])) < 2:
             continue
 
+        # C selected once per pool per fold (shared across ALL conditions)
         if C == "opt":
-            C_fix = dbc._get_opt_C_loo(
-                X_fix0[train_fix], fix_labels[train_fix], trial[train_fix], normalise_X=normalise_X
+            C_place = dbc._get_opt_C_loo(
+                X_place_train0[train_place], locs[train_place], trial[train_place], normalise_X=normalise_X
             )
-            C_shift = dbc._get_opt_C_loo(
-                X_shift_by_tau[0][train_shift], shift_labels[train_shift], trial[train_shift], normalise_X=normalise_X
+            C_dist = dbc._get_opt_C_loo(
+                X_dist_train0[train_dist], dists_int[train_dist], trial[train_dist], normalise_X=normalise_X
             )
         else:
-            C_fix = C_shift = float(C)
+            C_place = C_dist = float(C)
 
-        scaler_fix = StandardScaler().fit(X_fix0[train_fix]) if normalise_X else None
-        scaler_shift = StandardScaler().fit(X_shift_by_tau[0][train_shift]) if normalise_X else None
-        clf_fix = LogisticRegression(C=C_fix, class_weight="balanced", max_iter=10_000, random_state=0).fit(
-            _tf(scaler_fix, X_fix0[train_fix]), fix_labels[train_fix]
+        scaler_place = StandardScaler().fit(X_place_train0[train_place]) if normalise_X else None
+        scaler_dist = StandardScaler().fit(X_dist_train0[train_dist]) if normalise_X else None
+        clf_place = LogisticRegression(C=C_place, class_weight="balanced", max_iter=10_000, random_state=0).fit(
+            _tf(scaler_place, X_place_train0[train_place]), locs[train_place]
         )
-        clf_shift = LogisticRegression(C=C_shift, class_weight="balanced", max_iter=10_000, random_state=0).fit(
-            _tf(scaler_shift, X_shift_by_tau[0][train_shift]), shift_labels[train_shift]
+        clf_dist = LogisticRegression(C=C_dist, class_weight="balanced", max_iter=10_000, random_state=0).fit(
+            _tf(scaler_dist, X_dist_train0[train_dist]), dists_int[train_dist]
         )
 
-        outer_fix = (trial == test_trial) & fix_train_pool
-        if outer_fix.sum() > 0:
-            accs_fix.append(clf_fix.score(_tf(scaler_fix, X_fix0[outer_fix]), fix_labels[outer_fix]))
-        outer_shift = (trial == test_trial) & shift_train_pool
+        outer_place = (trial == test_trial) & place_train_pool
+        outer_dist = (trial == test_trial) & dist_train_pool
 
         test_idx = np.where(test_mask)[0]
         test_df = base_input_df.iloc[test_idx]
         sample_uid = np.array([f"{session.name}:{i}" for i in test_idx])
 
-        # fixed pool read-out (τ-invariant)
-        Yprob_fix = clf_fix.predict_proba(_tf(scaler_fix, X_fix0[test_idx]))
-        fix_err = fix_err_fn(Yprob_fix, test_df, clf_fix.classes_, envelope, include_center=include_center)
-        max_p_fix = Yprob_fix.max(axis=1)
+        # each pool's read-out, computed once per shift τ (then reused across conditions)
+        pe = {}  # place:    tf -> (signed_error_place, all_envelope_defined_place, max_p)
+        de = {}  # distance: tf -> (signed_error_dist,  all_envelope_defined_dist,  max_p)
+        for tf in needed_taus:
+            Xp = X_place_by_tau[tf]
+            Yp = clf_place.predict_proba(_tf(scaler_place, Xp[test_idx]))
+            perr = dbc._get_trajectory_error_place(
+                Yp, test_df, clf_place.classes_, envelope, include_center=include_center
+            )
+            pe[tf] = (perr["signed_error_place"], perr["all_envelope_defined_place"], Yp.max(axis=1))
+            if outer_place.sum() > 0:
+                place_acc_by_tau[tf].append(clf_place.score(_tf(scaler_place, Xp[outer_place]), locs[outer_place]))
 
-        for tf in tau_frames_grid:
-            tf = int(tf)
-            Xs_all = X_shift_by_tau[tf]
-            if outer_shift.sum() > 0:
-                accs_shift_by_tau[tf].append(
-                    clf_shift.score(_tf(scaler_shift, Xs_all[outer_shift]), shift_labels[outer_shift])
+            Xd = X_dist_by_tau[tf]
+            Yd = clf_dist.predict_proba(_tf(scaler_dist, Xd[test_idx]))
+            derr = dbc._get_trajectory_error_dist(
+                Yd, test_df, clf_dist.classes_, envelope, include_center=include_center
+            )
+            de[tf] = (derr["signed_error_dist"], derr["all_envelope_defined_dist"], Yd.max(axis=1))
+            if outer_dist.sum() > 0:
+                dist_acc_by_tau[tf].append(clf_dist.score(_tf(scaler_dist, Xd[outer_dist]), dists_int[outer_dist]))
+
+        # recombine per-pool read-outs into each condition (no extra decoder calls)
+        for cond in conditions:
+            recipe = shift_recipes[cond]
+            for tf in tau_frames_grid:
+                tf = int(tf)
+                ps, ds = recipe(tf)
+                se_p, def_p, mp_p = pe[ps]
+                se_d, def_d, mp_d = de[ds]
+                records.append(
+                    pd.DataFrame(
+                        {
+                            "sample_uid": sample_uid,
+                            "trial": trial[test_idx].astype(int),
+                            "loc": locs[test_idx],
+                            "dist_cur": dists_int[test_idx],
+                            "dirs": dirs[test_idx],
+                            "displacement": displacement[test_idx],
+                            "speed": speed[test_idx],
+                            "head_direction": head_direction[test_idx],
+                            "tau_frames": tf,
+                            "tau_sec": tf / FRAME_RATE,
+                            "condition": cond,
+                            "place_shift_frames": ps,
+                            "dist_shift_frames": ds,
+                            "signed_error_place": se_p,
+                            "all_envelope_defined_place": def_p,
+                            "signed_error_dist": se_d,
+                            "all_envelope_defined_dist": def_d,
+                            "max_p_loc": mp_p,
+                            "max_p_dist": mp_d,
+                        }
+                    )
                 )
-            Yprob_shift = clf_shift.predict_proba(_tf(scaler_shift, Xs_all[test_idx]))
-            shift_err = shift_err_fn(Yprob_shift, test_df, clf_shift.classes_, envelope, include_center=include_center)
-            max_p_shift = Yprob_shift.max(axis=1)
-
-            rec = {
-                "sample_uid": sample_uid,
-                "trial": trial[test_idx].astype(int),
-                "loc": locs[test_idx],
-                "dist_cur": dists_int[test_idx],
-                "dirs": dirs[test_idx],
-                "displacement": displacement[test_idx],
-                "speed": speed[test_idx],
-                "head_direction": head_direction[test_idx],
-                "tau_frames": tf,
-                "tau_sec": tf / FRAME_RATE,
-                fix_se: fix_err[fix_se],
-                fix_def: fix_err[fix_def],
-                shift_se: shift_err[shift_se],
-                shift_def: shift_err[shift_def],
-                "max_p_fix": max_p_fix,
-                "max_p_shift": max_p_shift,
-            }
-            records.append(pd.DataFrame(rec))
 
     if not records:
         return None
     out = pd.concat(records, axis=0, ignore_index=True)
 
-    fix_acc_mean = float(np.mean(accs_fix)) if accs_fix else np.nan
-    shift_acc_mean_by_tau = {tf: (float(np.mean(v)) if v else np.nan) for tf, v in accs_shift_by_tau.items()}
-    if shift_pool == "distance":
-        place_acc_mean, dist_acc_mean = fix_acc_mean, shift_acc_mean_by_tau[0]
-        out["max_p_loc"], out["max_p_dist"] = out["max_p_fix"], out["max_p_shift"]
-    else:
-        dist_acc_mean, place_acc_mean = fix_acc_mean, shift_acc_mean_by_tau[0]
-        out["max_p_dist"], out["max_p_loc"] = out["max_p_fix"], out["max_p_shift"]
-    out = out.drop(columns=["max_p_fix", "max_p_shift"])
+    place_acc_mean_by_tau = {tf: (float(np.mean(v)) if v else np.nan) for tf, v in place_acc_by_tau.items()}
+    dist_acc_mean_by_tau = {tf: (float(np.mean(v)) if v else np.nan) for tf, v in dist_acc_by_tau.items()}
+    place_acc_mean = place_acc_mean_by_tau.get(0, np.nan)
+    dist_acc_mean = dist_acc_mean_by_tau.get(0, np.nan)
 
-    out["shift_acc_by_tau"] = out["tau_frames"].map(shift_acc_mean_by_tau)
+    # per-row decoder accuracy at the shift each pool actually received this row
+    out["place_shift_acc"] = out["place_shift_frames"].map(place_acc_mean_by_tau)
+    out["dist_shift_acc"] = out["dist_shift_frames"].map(dist_acc_mean_by_tau)
     out["place_acc_mean"] = place_acc_mean
     out["place_chance"] = place_chance
     out["dist_acc_mean"] = dist_acc_mean
@@ -435,7 +455,6 @@ def get_session_lagged_corr_df(
     out["good_session"] = place_acc_mean > good_session_chance_mult * place_chance
     out["n_place_neurons"] = n_place_neurons
     out["n_distance_neurons"] = n_dist_neurons
-    out["shift_pool"] = shift_pool
     out["tau_true_frames"] = int(tau_true_frames)
     out["subject_ID"] = session.subject_ID
     out["maze_name"] = session.maze_name
@@ -451,7 +470,7 @@ def get_lagged_corr_df(
     maze_names=("maze_1", "maze_2", "rooms_maze"),
     days_on_maze="late",
     tau_frames_grid=None,
-    shift_pool="distance",
+    conditions=("distance", "place", "both_fwd", "both_back"),
     tau_true_frames=0,
     clamp_to_trial=False,
     n_jobs=-1,
@@ -460,10 +479,11 @@ def get_lagged_corr_df(
     verbose=True,
     **session_kwargs,
 ):
-    """Populate (or load cached) per-(sample, τ) results across subjects.
+    """Populate (or load cached) per-(sample, τ, condition) results across subjects.
 
-    `shift_pool`: "distance" (default; raw r_dist(τ)), "place", or "both" (runs
-    distance then place and concatenates so A(τ) is computable downstream).
+    All `conditions` are produced in ONE session pass (shared frozen decoders /
+    folds / inner reg split) — see get_session_lagged_corr_df. Sessions are loaded
+    once per (subject, maze).
     `save_label`: route to RESULTS_DIR/tests/<save_label>.parquet for sweeps.
     `**session_kwargs`: forwarded to get_session_lagged_corr_df (resolution,
     envelope, C, min_neurons, ...).
@@ -476,33 +496,6 @@ def get_lagged_corr_df(
         if verbose:
             print(f"Loading cached results from {save_path} ...")
         return pd.read_parquet(save_path)
-
-    # "both": run the distance and place sweeps and concatenate (then fall through to save)
-    if shift_pool == "both":
-        dfs = [
-            get_lagged_corr_df(
-                maze_names=maze_names,
-                days_on_maze=days_on_maze,
-                tau_frames_grid=tau_frames_grid,
-                shift_pool=sp,
-                tau_true_frames=tau_true_frames,
-                clamp_to_trial=clamp_to_trial,
-                n_jobs=n_jobs,
-                save=False,
-                save_label=None,
-                verbose=verbose,
-                **session_kwargs,
-            )
-            for sp in ("distance", "place")
-        ]
-        dfs = [d for d in dfs if d is not None and len(d) > 0]
-        results_df = pd.concat(dfs, axis=0, ignore_index=True) if dfs else pd.DataFrame()
-        if save and len(results_df) > 0:
-            save_path.parent.mkdir(parents=True, exist_ok=True)
-            results_df.to_parquet(save_path)
-            if verbose:
-                print(f"Saved results to {save_path}.")
-        return results_df
 
     distance_tuned, place_tuned = dbc.get_tuned_neurons()
 
@@ -532,7 +525,7 @@ def get_lagged_corr_df(
                         distance_tuned=distance_tuned,
                         place_tuned=place_tuned,
                         tau_frames_grid=tau_frames_grid,
-                        shift_pool=shift_pool,
+                        conditions=conditions,
                         tau_true_frames=tau_true_frames,
                         clamp_to_trial=clamp_to_trial,
                         verbose=False,
@@ -547,7 +540,7 @@ def get_lagged_corr_df(
                         distance_tuned=distance_tuned,
                         place_tuned=place_tuned,
                         tau_frames_grid=tau_frames_grid,
-                        shift_pool=shift_pool,
+                        conditions=conditions,
                         tau_true_frames=tau_true_frames,
                         clamp_to_trial=clamp_to_trial,
                         verbose=verbose,
@@ -575,17 +568,24 @@ def compute_lag_profiles(
     results_df,
     maze_names=("maze_1", "maze_2"),
     good_sessions_only=True,
-    regress_out_displacement=True,
-    regress_out_speed=True,
+    regress_out_displacement=False,
+    regress_out_speed=False,
     regress_out_head_direction=False,
     corr_method="pearson",
 ):
     """Per-(subject, τ) place↔distance bias correlations and the directional D(τ).
 
-    Order matches decoding_bias_corr.plot_decoding_error_corr: filter → group by
-    subject → residualise covariates → correlate (via dbc._one_corr/_residualise).
-    A COMMON valid-sample mask is locked per (subject, shift_pool) across ALL τ so
-    N(τ) is constant and r(τ)'s shape isn't confounded by varying N.
+    Order: filter → group by subject → (optionally) residualise covariates → correlate
+    (via dbc._one_corr/_residualise). A COMMON valid-sample mask is locked per
+    (subject, condition) across ALL τ so N(τ) is constant and r(τ)'s shape isn't
+    confounded by varying N.
+
+    Covariate residualisation (displacement/speed) is OFF by default: the co-shift
+    controls (both_fwd/both_back) now measure the behavioural slide DIRECTLY as
+    asym_both(τ), so the right way to remove it is the D − asym_both subtraction below,
+    not a separate (imperfect, partly double-correcting) linear pre-correction. Re-enable
+    the regress_out_* flags only to sanity-check that residualisation flattens the rising
+    co-shift curve (it should), not for the headline estimate.
 
     DIRECTIONAL STATISTIC. The earlier A(τ) = r_dist(τ) − r_place(−τ) was WRONG: a
     distance-lead boosts BOTH r_dist(+τ) (delay distance to re-align) AND r_place(−τ)
@@ -602,10 +602,16 @@ def compute_lag_profiles(
     test it over a τ window (see summarise_lag_profiles), NOT at the r_dist peak τ*.
 
     Returns a tidy df with columns: subject_ID, tau_frames, tau_sec, r_dist, r_place,
-    asym_dist, asym_place, D. (r_place / asym_place / D are NaN unless the input
-    contains shift_pool='place'.)
+    r_both_fwd, r_both_back, asym_dist, asym_place, D, asym_both, D_minus_coshift. A
+    column is NaN where its condition is absent from the input. asym_both(τ) =
+    r_both_fwd(τ) − r_both_fwd(−τ) is the co-shift (zero-relative-lag) slide baseline;
+    D_minus_coshift = D − 2·asym_both is PROVISIONAL (the control-corrected estimator
+    is finalised later — see plan).
     """
     df = results_df.copy()
+    # back-compat: legacy parquet keyed by shift_pool ∈ {distance, place}
+    if "condition" not in df.columns and "shift_pool" in df.columns:
+        df = df.rename(columns={"shift_pool": "condition"})
     if maze_names is not None:
         df = df[df.maze_name.isin(maze_names)]
     if good_sessions_only:
@@ -613,7 +619,7 @@ def compute_lag_profiles(
     corr_fn = spearmanr if corr_method == "spearman" else pearsonr
 
     rows = []
-    for shift_pool, pool_df in df.groupby("shift_pool"):
+    for condition, pool_df in df.groupby("condition"):
         for subject_ID, sdf in pool_df.groupby("subject_ID"):
             sdf = sdf.copy()
             valid = (
@@ -640,7 +646,7 @@ def compute_lag_profiles(
                 r = res[0] if res is not None else np.nan
                 rows.append(
                     {
-                        "shift_pool": shift_pool,
+                        "condition": condition,
                         "subject_ID": subject_ID,
                         "tau_frames": int(tf),
                         "tau_sec": int(tf) / FRAME_RATE,
@@ -652,27 +658,47 @@ def compute_lag_profiles(
     if long.empty:
         return long
 
-    r_dist = long[long.shift_pool == "distance"].set_index(["subject_ID", "tau_frames"])["r"].rename("r_dist")
-    r_place = long[long.shift_pool == "place"].set_index(["subject_ID", "tau_frames"])["r"].rename("r_place")
+    def _pivot(cond, name):
+        sub = long[long.condition == cond]
+        return None if sub.empty else sub.set_index(["subject_ID", "tau_frames"])["r"].rename(name)
+
+    series_by_name = {
+        "r_dist": _pivot("distance", "r_dist"),
+        "r_place": _pivot("place", "r_place"),
+        "r_both_fwd": _pivot("both_fwd", "r_both_fwd"),
+        "r_both_back": _pivot("both_back", "r_both_back"),
+    }
 
     taus = sorted(long.tau_frames.unique())
     subjects = sorted(long.subject_ID.unique())
     prof = pd.DataFrame([(s, tf) for s in subjects for tf in taus], columns=["subject_ID", "tau_frames"])
     prof["tau_sec"] = prof.tau_frames / FRAME_RATE
-    prof = prof.merge(r_dist.reset_index(), on=["subject_ID", "tau_frames"], how="left")
-    prof = prof.merge(r_place.reset_index(), on=["subject_ID", "tau_frames"], how="left")
+    for name, series in series_by_name.items():
+        if series is not None:
+            prof = prof.merge(series.reset_index(), on=["subject_ID", "tau_frames"], how="left")
+        else:
+            prof[name] = np.nan
     # Directional D(τ): combine each sweep's OWN sign-asymmetry (see docstring). Pull the
     # τ↔−τ partners by joining on INTEGER tau_frames (B7), then add the two sweeps so the
     # directional component adds rather than cancels.
-    neg = prof[["subject_ID", "tau_frames", "r_dist", "r_place"]].rename(
-        columns={"tau_frames": "neg_tau", "r_dist": "r_dist_negtau", "r_place": "r_place_negtau"}
+    neg = prof[["subject_ID", "tau_frames", "r_dist", "r_place", "r_both_fwd"]].rename(
+        columns={
+            "tau_frames": "neg_tau",
+            "r_dist": "r_dist_negtau",
+            "r_place": "r_place_negtau",
+            "r_both_fwd": "r_both_fwd_negtau",
+        }
     )
     prof["neg_tau"] = -prof["tau_frames"]
     prof = prof.merge(neg, on=["subject_ID", "neg_tau"], how="left")
     prof["asym_dist"] = prof["r_dist"] - prof["r_dist_negtau"]
     prof["asym_place"] = prof["r_place_negtau"] - prof["r_place"]
     prof["D"] = prof["asym_dist"] + prof["asym_place"]
-    return prof.drop(columns=["neg_tau", "r_dist_negtau", "r_place_negtau"])
+    # co-shift (zero-relative-lag) slide baseline: asymmetry of the co-shift curve
+    prof["asym_both"] = prof["r_both_fwd"] - prof["r_both_fwd_negtau"]
+    # PROVISIONAL control-corrected directional statistic (final estimator deferred — see plan)
+    prof["D_minus_coshift"] = prof["D"] - 2 * prof["asym_both"]
+    return prof.drop(columns=["neg_tau", "r_dist_negtau", "r_place_negtau", "r_both_fwd_negtau"])
 
 
 def _theta_half_cycle_frames():
@@ -760,7 +786,21 @@ def summarise_lag_profiles(
                     verdict = "no resolvable within-theta lead (within-theta D n.s.)"
                 print(f"=> {verdict}")
         else:
-            print("\n(D(τ) unavailable — input lacks shift_pool='place'; load the 'both' sweep for the directional test.)")
+            print("\n(D(τ) unavailable — input lacks the 'place' condition; run all conditions for the directional test.)")
+
+        has_both = "asym_both" in prof.columns and prof["asym_both"].notna().any()
+        if has_both:
+            mean_ab, sem_ab = by_tau["asym_both"].mean(), by_tau["asym_both"].sem()
+            print(
+                "\n-- co-shift control: asym_both(τ) = r_both_fwd(τ) − r_both_fwd(−τ)"
+                "   (both pools shifted together → zero relative lag, pure behavioural slide) --"
+                "\nacross-subject mean asym_both(τ>0):"
+            )
+            for tf in [t for t in sorted(prof.tau_frames.unique()) if t > 0]:
+                print(
+                    f"  τ=+{tf:<2d} ({tf/FRAME_RATE*1000:+6.1f} ms): "
+                    f"asym_both={mean_ab.get(tf, np.nan):+.4f} ± {sem_ab.get(tf, np.nan):.4f}"
+                )
 
         r0 = mean_r_dist.get(0, np.nan)
         print(
@@ -777,11 +817,19 @@ def summarise_lag_profiles(
                 f"place {sess.place_acc_mean.mean():.3f} vs chance {sess.place_chance.mean():.3f}; "
                 f"distance {sess.dist_acc_mean.mean():.3f} vs chance {sess.dist_chance.mean():.3f}"
             )
-            acc_by_tau = (
-                rdf.drop_duplicates(["session_name", "tau_frames"]).groupby("tau_frames")["shift_acc_by_tau"].mean()
-            )
-            peak_acc_tau = int(acc_by_tau.idxmax())
-            print(f"shifted-pool accuracy peaks at τ={peak_acc_tau:+d} ({peak_acc_tau/FRAME_RATE*1000:+.1f} ms)")
+            if "dist_shift_acc" in rdf.columns and "condition" in rdf.columns:
+                dcond = rdf[rdf.condition == "distance"]
+                acc_by_tau = (
+                    dcond.drop_duplicates(["session_name", "tau_frames"])
+                    .groupby("tau_frames")["dist_shift_acc"]
+                    .mean()
+                )
+                if acc_by_tau.notna().any():
+                    peak_acc_tau = int(acc_by_tau.idxmax())
+                    print(
+                        f"distance-pool accuracy peaks at shift τ={peak_acc_tau:+d} "
+                        f"({peak_acc_tau/FRAME_RATE*1000:+.1f} ms)"
+                    )
     return {
         "tau_star_frames": tau_star,
         "tau_star_sec": tau_star_sec,
@@ -804,7 +852,7 @@ PROFILE_INPUT_COLUMNS = [
     "subject_ID",
     "maze_name",
     "good_session",
-    "shift_pool",
+    "condition",
     "tau_frames",
     "sample_uid",
     "signed_error_place",
@@ -817,7 +865,7 @@ PROFILE_INPUT_COLUMNS = [
 ]
 
 
-def load_lagged_corr_df(save_label="lagged_50ms_both", columns=PROFILE_INPUT_COLUMNS):
+def load_lagged_corr_df(save_label="lagged_50ms_4cond", columns=PROFILE_INPUT_COLUMNS):
     """Load a saved sweep parquet. `columns=None` loads the full (~40M-row) df;
     the default subset is enough for `compute_lag_profiles` and is much lighter."""
     path = (
@@ -828,7 +876,7 @@ def load_lagged_corr_df(save_label="lagged_50ms_both", columns=PROFILE_INPUT_COL
     return pd.read_parquet(path, columns=columns)
 
 
-def load_lag_profiles(save_label="lagged_50ms_both", maze_names=("maze_1", "maze_2"), **profile_kwargs):
+def load_lag_profiles(save_label="lagged_50ms_4cond", maze_names=("maze_1", "maze_2"), **profile_kwargs):
     """Convenience: load the sweep (column-subset) and return per-(subject, τ) profiles.
     `**profile_kwargs` forwarded to `compute_lag_profiles` (regress_out_*, corr_method, good_sessions_only)."""
     df = load_lagged_corr_df(save_label=save_label)
@@ -836,29 +884,50 @@ def load_lag_profiles(save_label="lagged_50ms_both", maze_names=("maze_1", "maze
 
 
 def plot_lag_profiles(
-    profiles_df, show_subjects=False, color_dist="indigo", color_place="darkorange", color_D="crimson", axes=None
+    profiles_df,
+    show_subjects=False,
+    color_dist="indigo",
+    color_place="darkorange",
+    color_both="seagreen",
+    color_D="crimson",
+    axes=None,
 ):
-    """Plot across-subject r_dist(τ), r_place(τ) (top) and the directional D(τ) (bottom)
-    against lag τ (ms). `profiles_df` = output of `compute_lag_profiles`. Returns the axes;
-    writes nothing — call `plt.show()` if not in an interactive/inline backend.
+    """Plot across-subject r_dist(τ), r_place(τ) and the co-shift baseline r_both(τ)
+    (top), and the directional D(τ) with the co-shift slide baseline asym_both(τ)
+    (bottom), against lag τ (ms). Accepts EITHER the `compute_lag_profiles` output OR a
+    raw per-sample results df (in which case `compute_lag_profiles` is run first).
+    Returns the axes; writes nothing — call `plt.show()` if not inline.
 
-    Sign convention: +τ = shifted pool delayed (read-out reflects its earlier content); τ>0 ⇒ shifted
-    pool leads. D(τ)>0 ⇒ distance leads place. The shaded band marks ±half a theta cycle: ONLY inside
-    it is D phase-unambiguous as a within-theta lead; the tail beyond is slow-timescale / drift-prone.
+    Sign convention: +τ = shifted pool delayed (read-out reflects its earlier content);
+    τ>0 ⇒ shifted pool leads. D(τ)>0 ⇒ distance leads place. The shaded band marks ±half
+    a theta cycle: ONLY inside it is D phase-unambiguous as a within-theta lead.
     """
     from matplotlib import pyplot as plt
 
-    prof = profiles_df.copy()
+    prof = profiles_df
+    if "r_dist" not in prof.columns:  # handed a raw per-sample df → build profiles first
+        prof = compute_lag_profiles(prof)
+    prof = prof.copy()
     taus = np.sort(prof.tau_frames.unique())
     ms = taus * 1000.0 / FRAME_RATE
     g = prof.groupby("tau_frames")
-    rd_m, rd_s = g.r_dist.mean().reindex(taus), g.r_dist.sem().reindex(taus)
-    rp_m, rp_s = g.r_place.mean().reindex(taus), g.r_place.sem().reindex(taus)
-    D_m, D_s = g.D.mean().reindex(taus), g.D.sem().reindex(taus)
     half_ms = _theta_half_cycle_frames() * 1000.0 / FRAME_RATE
 
+    def _ms(col):
+        if col not in prof.columns:
+            empty = pd.Series(np.nan, index=taus)
+            return empty, empty
+        return g[col].mean().reindex(taus), g[col].sem().reindex(taus)
+
+    def _band(ax, col, color, label, alpha=0.25, lw=2.0, ls="-"):
+        m, s = _ms(col)
+        if not m.notna().any():
+            return
+        ax.fill_between(ms, (m - s).values, (m + s).values, color=color, alpha=alpha, lw=0)
+        ax.plot(ms, m.values, color=color, lw=lw, ls=ls, label=label)
+
     if axes is None:
-        _, axes = plt.subplots(2, 1, figsize=(5, 5), sharex=True)
+        _, axes = plt.subplots(2, 1, figsize=(5.5, 5.5), sharex=True)
     ax0, ax1 = axes
     for ax in axes:
         ax.spines[["top", "right"]].set_visible(False)
@@ -870,19 +939,24 @@ def plot_lag_profiles(
         for _, sdf in prof.groupby("subject_ID"):
             sdf = sdf.set_index("tau_frames").reindex(taus)
             ax0.plot(ms, sdf.r_dist.values, color=color_dist, alpha=0.15, lw=0.8)
-    ax0.fill_between(ms, (rd_m - rd_s).values, (rd_m + rd_s).values, color=color_dist, alpha=0.25, lw=0)
-    ax0.plot(ms, rd_m.values, color=color_dist, lw=2, label="shift distance — r_dist(τ)")
-    ax0.fill_between(ms, (rp_m - rp_s).values, (rp_m + rp_s).values, color=color_place, alpha=0.2, lw=0)
-    ax0.plot(ms, rp_m.values, color=color_place, lw=2, label="shift place — r_place(τ)")
+    _band(ax0, "r_dist", color_dist, "shift distance — r_dist(τ)")
+    _band(ax0, "r_place", color_place, "shift place — r_place(τ)", alpha=0.2)
+    _band(ax0, "r_both_fwd", color_both, "co-shift fwd — r_both_fwd(τ)", alpha=0.12, lw=1.5)
+    bb_m, _ = _ms("r_both_back")
+    if bb_m.notna().any():
+        ax0.plot(ms, bb_m.values, color=color_both, lw=1.0, ls="--", alpha=0.7, label="co-shift back — r_both_back(τ)")
     ax0.set_ylabel("place↔distance\nbias corr  r(τ)")
-    ax0.legend(frameon=False, fontsize=8)
+    ax0.legend(frameon=False, fontsize=7)
 
     if show_subjects:
         for _, sdf in prof.groupby("subject_ID"):
             sdf = sdf.set_index("tau_frames").reindex(taus)
             ax1.plot(ms, sdf.D.values, color=color_D, alpha=0.15, lw=0.8)
-    ax1.fill_between(ms, (D_m - D_s).values, (D_m + D_s).values, color=color_D, alpha=0.25, lw=0)
-    ax1.plot(ms, D_m.values, color=color_D, lw=2)
+    _band(ax1, "D", color_D, "directional D(τ)")
+    ab_m, _ = _ms("asym_both")
+    if ab_m.notna().any():
+        ax1.plot(ms, ab_m.values, color=color_both, lw=1.5, ls="--", label="co-shift baseline asym_both(τ)")
     ax1.set_ylabel("directional D(τ)\n(+ ⇒ distance leads)")
-    ax1.set_xlabel(f"lag τ (ms)    [+τ ⇒ distance delayed;  shaded = ±½ theta cycle (±{half_ms:.0f} ms)]")
+    ax1.legend(frameon=False, fontsize=7)
+    ax1.set_xlabel(f"lag τ (ms)    [+τ ⇒ shifted pool delayed;  shaded = ±½ theta cycle (±{half_ms:.0f} ms)]")
     return axes
