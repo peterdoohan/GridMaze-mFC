@@ -24,7 +24,6 @@ from matplotlib import pyplot as plt
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import butter, filtfilt, hilbert
 from scipy.stats import false_discovery_control, ttest_1samp, ttest_rel, zscore
-from statsmodels.stats.multitest import multipletests
 import statsmodels.formula.api as smf
 
 from GridMaze.analysis.core import get_sessions as gs
@@ -633,16 +632,26 @@ def test_decision_traces_pairwise(
     step=0.2,
     categories=("agree", "chose_structure", "chose_habit"),
     alpha=0.05,
+    alternative="greater",
 ):
     """
     Sliding-bin pairwise paired t-tests of `variable` across categories. In each
     non-overlapping `step`-wide bin within `window`, per-subject means are taken
-    per category, then `ttest_rel` is applied for every pair of categories,
-    Holm-corrected across pairs within bin. Time is scanned, not corrected
-    across (cluster-based permutation is the right tool for that).
+    per category, then `ttest_rel(a, b, alternative=alternative)` is applied for
+    every pair (a, b) of categories. With the default one-sided
+    `alternative="greater"`, each test asks whether the earlier-listed category
+    (`category_a`, fixed by the order of `categories`) has the HIGHER mean
+    `variable`; pass "less" for the opposite tail or "two-sided" for a two-tailed
+    test. Raw p-values are then FDR-corrected (Benjamini-Hochberg,
+    `false_discovery_control`) across time bins, separately per category pair --
+    i.e. each pair's sequence of bin tests is one correction family, matching the
+    per-predictor across-time FDR in `regress_traces`. This accounts for the
+    time-scanning multiple-comparisons problem the previous within-bin Holm step
+    ignored. (Cluster-based permutation remains the more principled option for
+    autocorrelated traces.)
 
     Returns a tidy df: bin_center, category_a, category_b, t, p_raw, p_corrected,
-    n_subjects, significant.
+    n_subjects, alternative, significant.
     """
     n_bins = int(round((window[1] - window[0]) / step))
     edges = np.linspace(window[0], window[1], n_bins + 1)
@@ -652,23 +661,14 @@ def test_decision_traces_pairwise(
     for left, right in zip(edges[:-1], edges[1:]):
         bin_df = df[(df.time_from_decision >= left) & (df.time_from_decision < right)]
         per_subj = bin_df.groupby(["subject_ID", "category"])[variable].mean().unstack("category")
-        p_raws, t_stats, ns, valid = [], [], [], []
+        center = (left + right) / 2
         for a, b in pairs:
             if a not in per_subj.columns or b not in per_subj.columns:
                 continue
             paired = per_subj[[a, b]].dropna()
             if len(paired) < 2:
                 continue
-            t, p = ttest_rel(paired[a], paired[b])
-            p_raws.append(p)
-            t_stats.append(t)
-            ns.append(len(paired))
-            valid.append((a, b))
-        if not p_raws:
-            continue
-        p_corrs = multipletests(p_raws, method="holm")[1]
-        center = (left + right) / 2
-        for (a, b), t, p, pc, n in zip(valid, t_stats, p_raws, p_corrs, ns):
+            t, p = ttest_rel(paired[a], paired[b], alternative=alternative)
             rows.append(
                 {
                     "bin_center": float(center),
@@ -676,12 +676,17 @@ def test_decision_traces_pairwise(
                     "category_b": b,
                     "t": float(t),
                     "p_raw": float(p),
-                    "p_corrected": float(pc),
-                    "n_subjects": int(n),
-                    "significant": bool(pc < alpha),
+                    "n_subjects": int(len(paired)),
+                    "alternative": alternative,
                 }
             )
-    return pd.DataFrame(rows)
+    out = pd.DataFrame(rows)
+    if out.empty:
+        return out
+    # FDR (Benjamini-Hochberg) across time bins, separately per category pair
+    out["p_corrected"] = out.groupby(["category_a", "category_b"])["p_raw"].transform(false_discovery_control)
+    out["significant"] = out.p_corrected < alpha
+    return out
 
 
 def plot_decision_traces(
@@ -690,12 +695,14 @@ def plot_decision_traces(
     categories=("chose_structure", "chose_habit"),
     window=(-1.5, 1.5),
     show_stats=True,
-    test_window=(-1, 0),
+    test_window=(-0.6, -0.2),
     test_step=0.1,
     alpha=0.05,
+    alternative="greater",
     category_map=None,
     ax=None,
     colors=None,
+    print_stats=False,
 ):
     """
     Cross-subject mean ± SE peri-decision trace of `variable` -- per-subject
@@ -718,10 +725,12 @@ def plot_decision_traces(
 
     If `show_stats=True`, pairwise paired-test significance is overlaid: in
     each `test_step`-wide bin within `test_window`, per-subject mean `variable`
-    is compared between every pair of categories via `ttest_rel`, Holm-corrected
-    across pairs within bin (see `test_decision_traces_pairwise`). Significant
-    pairs are drawn as colored horizontal segments above the traces, one row
-    per category pair; segment color blends the two category colors.
+    is compared between every pair of categories via
+    `ttest_rel(a, b, alternative=alternative)` (default one-sided "greater":
+    earlier-listed category > later), then FDR-corrected across time bins per
+    pair (see `test_decision_traces_pairwise`). Significant pairs are drawn as
+    colored horizontal segments above the traces, one row per category pair;
+    segment color blends the two category colors.
 
     Returns the underlying stats df if `show_stats=True`, else None.
     """
@@ -763,6 +772,7 @@ def plot_decision_traces(
         step=test_step,
         categories=categories,
         alpha=alpha,
+        alternative=alternative,
     )
     ymin, ymax = ax.get_ylim()
     row_h = (ymax - ymin) * 0.05
@@ -790,4 +800,5 @@ def plot_decision_traces(
             color=pair_color,
         )
     ax.set_ylim(ymin, ymax + row_h * (len(pairs) + 1))
-    return stats_df
+    if print_stats:
+        print(stats_df)
