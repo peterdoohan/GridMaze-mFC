@@ -214,6 +214,59 @@ def plot_phase_offset_polar(
         print(f"  bootstrap p:   {p_boot:.4g}")
 
 
+def plot_place_vs_distance(
+    place_bias,
+    distance_bias,
+    place_color="darkred",
+    distance_color="darkblue",
+    markers=True,
+    ax=None,
+):
+    """Place & distance decoding bias over one theta cycle, on shared axes.
+
+    Takes the subjects × phases bias dfs (e.g. from `get_place_bias`/`get_distance_bias`
+    or `get_double_decoding_bias`). Each curve is amplitude-normalised — divided by its
+    own fitted-sinusoid amplitude — so the two modulation strengths are directly
+    comparable. darkred = place, darkblue = distance.
+    """
+    decoders = {
+        "place": (place_bias, place_color),
+        "distance": (distance_bias, distance_color),
+    }
+    if ax is None:
+        _, ax = plt.subplots(1, 1, figsize=(2.5, 2))
+    ax.axhline(0, color="k", ls="--", alpha=0.5)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.set_xlabel("theta phase")
+    ax.set_ylabel("modulation (a.u.)")
+
+    x_curve = np.linspace(-np.pi, np.pi, 200)
+    for name, (dec_bias, color) in decoders.items():
+        phases = dec_bias.columns.values.astype(float)
+        dec_mean = dec_bias.mean().values
+        dec_sem = dec_bias.sem().values
+        fit = tmu.fit_sinusoid(phases, dec_mean, fit_constant=True, return_as="params")
+        scale = 1.0 / fit["A"] if fit["A"] > 0 else 1.0
+        if markers:
+            ax.errorbar(
+                phases,
+                dec_mean * scale,
+                yerr=dec_sem * scale,
+                fmt="o",
+                color=color,
+                markersize=4,
+                elinewidth=1.5,
+                label=name,
+            )
+        y_dec = np.sin(x_curve + fit["phi"]) + fit["C"] * scale
+        ax.plot(x_curve, y_dec, color=color, lw=1.5, label=name if not markers else None)
+
+    ax.set_xticks([-np.pi, -np.pi / 2, 0, np.pi / 2, np.pi])
+    ax.set_xticklabels(["-π", "", "0", "", "π"])
+    ax.legend(frameon=False, fontsize=8)
+    return ax
+
+
 # %% Avg mod ref lfp plots
 
 
