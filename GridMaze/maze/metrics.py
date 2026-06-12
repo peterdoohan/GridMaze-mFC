@@ -216,6 +216,37 @@ def _boundary_distance_RDM(simple_maze, norm="max", maze_width=7):
     return RDM_df.astype(float)
 
 
+def get_node_fitness(simple_maze):
+    """
+    Per-node 'fitness' = 1 - corr(geodesic_distance, euclidean_distance) of the distances
+    from a node to every other location, computed on the extended maze exactly as in
+    _get_node_fitness_RDM (path distances are halved because the extended maze inserts an
+    edge-node between every pair of adjacent nodes). High fitness => paths from this node
+    are poorly predicted by euclidean distance (more 'winding' structure).
+
+    Returns {node_label: fitness} for nodes only (goals are always nodes).
+    """
+    coord2label = mr.get_maze_coord2label(simple_maze)
+    extended_maze = mr.get_extended_simple_maze(simple_maze)
+    all_pairs_path_dist = dict(nx.all_pairs_dijkstra_path_length(extended_maze))
+    label2fitness = {}
+    for coord_1, pair_lengths in all_pairs_path_dist.items():
+        label_1 = coord2label[coord_1]
+        if "-" in label_1:  # edge, skip (goals are nodes)
+            continue
+        path_dist = np.array(list(pair_lengths.values())) / 2
+        eucl_dist = []
+        for coord_2 in pair_lengths.keys():
+            if "-" in coord2label[coord_2]:  # edge
+                coord_2 = np.array(coord_2).mean(axis=0)
+            else:  # node
+                coord_2 = np.array(coord_2)
+            eucl_dist.append(euclidean(np.array(coord_1), coord_2))
+        eucl_dist = np.array(eucl_dist)
+        label2fitness[label_1] = 1 - np.corrcoef(path_dist, eucl_dist)[0, 1]
+    return label2fitness
+
+
 def _get_node_fitness_RDM(simple_maze, norm="max"):
     """ """
     coord2label = mr.get_maze_coord2label(simple_maze)
