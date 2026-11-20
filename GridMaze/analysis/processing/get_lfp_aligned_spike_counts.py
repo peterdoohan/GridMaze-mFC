@@ -43,21 +43,30 @@ def _get_navigation_lfp_phase_binned_spike_counts_df(processed_data_path, lfp_ph
             f"Missing prerequist processed data to generate navigation_lfp_phase_binned_spike_counts_df for {processed_data_path}"
         )
         return None
-    # convert to DataFrame
-    cluster_phase_spike_counts = lfp_phase_binned_spike_counts[
-        "aligned_spike_counts"
-    ].T  # [n_frames, n_bins, n_clusters]
+    cluster_IDs = lfp_phase_binned_spike_counts["cluster_IDs"]
+    cluster_unique_IDs = convert.cluster_IDs2scluster_unique_IDs(session_info, cluster_IDs)
+    return phase_binned_spike_counts2df(
+        lfp_phase_binned_spike_counts["aligned_spike_counts"],
+        cluster_unique_IDs,
+        lfp_phase_binned_spike_counts["bin_edges"],
+        lfp_phase_binned_spike_counts["t_out"],
+        lfp_phase=lfp_phase,
+    )
+
+
+def phase_binned_spike_counts2df(aligned_spike_counts, cluster_unique_IDs, bin_edges, frame_times, lfp_phase="theta"):
+    """
+    Convert phase binned spike counts [n_clusters, n_bins, n_frames] to a DataFrame with
+    frame times in the index and (spike_count, cluster_unique_ID, phase_bin) columns.
+    """
+    cluster_phase_spike_counts = aligned_spike_counts.T  # [n_frames, n_bins, n_clusters]
     cluster_phase_spike_counts = cluster_phase_spike_counts.reshape(
         cluster_phase_spike_counts.shape[0], -1
     )  # [n_frames, n_bins * n_clusters]
-    cluster_IDs = lfp_phase_binned_spike_counts["cluster_IDs"]
-    cluster_unique_IDs = convert.cluster_IDs2scluster_unique_IDs(session_info, cluster_IDs)
-    phase_bin_edges = lfp_phase_binned_spike_counts["bin_edges"]
-    phase_bin_centers = (phase_bin_edges[:-1] + phase_bin_edges[1:]) / 2
-    time = lfp_phase_binned_spike_counts["t_out"]
+    phase_bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
     df = pd.DataFrame(
         data=cluster_phase_spike_counts,
-        index=time,
+        index=frame_times,
         columns=pd.MultiIndex.from_product(
             [["spike_count"], phase_bin_centers, cluster_unique_IDs],
             names=["", f"{lfp_phase}_phase_bin", "cluster_unique_ID"],
@@ -89,6 +98,25 @@ def get_lfp_phase_binned_spike_counts(processed_data_path, lfp_phase="theta", n_
     # load frame times data
     trajectories_df = load_data.load(processed_data_path / "frames.trajectories.htsv")
     frame_times = trajectories_df.time.to_numpy()
+    aligned_spike_counts = count_spikes_per_phase_bin(
+        spike_times, spike_clusters, cluster_IDs, lfp_times, lfp_phase_bins, frame_times, n_bins
+    )
+    return {
+        "aligned_spike_counts": aligned_spike_counts,  # shape (n_clusters, n_bins, n_frames)
+        "t_out": frame_times,  # time of each frame
+        "bin_edges": bin_edges,  # edges of the phase bins
+        "cluster_IDs": cluster_IDs,  # unique cluster IDs
+    }
+
+
+def count_spikes_per_phase_bin(
+    spike_times, spike_clusters, cluster_IDs, lfp_times, lfp_phase_bins, frame_times, n_bins=12
+):
+    """
+    Count spikes per cluster x lfp phase bin in each video frame.
+    Each spike is assigned the phase bin of the last lfp sample at or before the spike time.
+    Returns array of shape (n_clusters, n_bins, n_frames).
+    """
     start_frame_times = frame_times - (  # offset by half a frame to get spike counts within each frame
         1 / (2 * FRAME_RATE)
     )
@@ -106,12 +134,7 @@ def get_lfp_phase_binned_spike_counts(processed_data_path, lfp_phase="theta", n_
             # count spikes in each frame
             cumsum_spike_counts = np.searchsorted(spike_times_in_bin, start_frame_times)
             aligned_spike_counts[i, bin_idx, :] = np.diff(cumsum_spike_counts, prepend=cumsum_spike_counts[0])
-    return {
-        "aligned_spike_counts": aligned_spike_counts,  # shape (n_clusters, n_bins, n_frames)
-        "t_out": frame_times,  # time of each frame
-        "bin_edges": bin_edges,  # edges of the phase bins
-        "cluster_IDs": cluster_IDs,  # unique cluster IDs
-    }
+    return aligned_spike_counts
 
 
 # %% LFP wrangling functions
