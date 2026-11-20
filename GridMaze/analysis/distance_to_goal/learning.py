@@ -143,6 +143,7 @@ def get_session_dtg_encoding(
     dtg_n_bases=8,
     dtg_basis="gamma",
     n_folds=10,
+    min_trials=5,
     min_spikes=500,
     max_steps_to_goal=30,
     include_multi_units=False,
@@ -166,8 +167,10 @@ def get_session_dtg_encoding(
     -------
     samples_df : one row per (cluster_unique_ID, held-out navigation bin) with `y`,
         `mu_null`, `mu_reduced_pd`, `mu_reduced_dtg`, `mu_full`, the geodesic
-        `distance_to_goal`, `trial`, `fold`, plus session metadata. Aggregate to per-band
-        unique-DTG D2 via `aggregate_to_dtg_d2`. Empty df if the session has too few trials.
+        `distance_to_goal`, `trial`, `fold`, `bin_idx`, plus session metadata. Aggregate to
+        per-band unique-DTG D2 via `aggregate_to_dtg_d2`. The fold count adapts to the trial
+        count (min(n_folds, n_trials)), so sparse early-learning sessions still contribute
+        (leave-one-trial-out when few); a session with < `min_trials` trials returns empty.
     """
     # 1) PD bases: all OTHER same-maze sessions (cached); unchanged from decision_encoding
     bases_df = pdb.get_session_pd_bases(session, n_bases=pd_n_bases, dim_red="pca")
@@ -202,14 +205,18 @@ def get_session_dtg_encoding(
     # across features/neurons (zero-variance columns like the null intercept pass through)
     feature_sets = {name: _standardize_columns(X, nav_per_bin) for name, X in feature_sets.items()}
 
-    # 5) Random k-fold split by trial number
+    # 5) Random k-fold split by trial number. Adapt the fold count to the trial count so sparse
+    # EARLY-LEARNING sessions still contribute (day 1-2 often run < n_folds trials): fall back to
+    # min(n_folds, n_trials) folds -- i.e. leave-one-trial-out when trials are few. Sessions with
+    # < min_trials are skipped (too sparse for any meaningful CV).
     all_trials = navigation_spikes_df.trial.dropna().unique()
-    if len(all_trials) < n_folds:
+    if len(all_trials) < min_trials:
         if verbose:
-            print(f"  {session.name}: only {len(all_trials)} trials (< n_folds={n_folds}); skipping")
+            print(f"  {session.name}: only {len(all_trials)} trials (< min_trials={min_trials}); skipping")
         return pd.DataFrame()
+    effective_folds = min(n_folds, len(all_trials))
     rng = np.random.default_rng(seed=random_state)
-    test_trials_per_fold = np.array_split(rng.permutation(all_trials), n_folds)
+    test_trials_per_fold = np.array_split(rng.permutation(all_trials), effective_folds)
 
     # 6) Per-fold per-cluster fitting + scoring of all held-out navigation bins
     fold_results = [
@@ -229,7 +236,7 @@ def get_session_dtg_encoding(
             random_state=random_state,
             verbose=verbose,
         )
-        for i in range(n_folds)
+        for i in range(effective_folds)
     ]
     fold_results = [df for df in fold_results if df is not None and not df.empty]
     samples_df = pd.concat(fold_results, ignore_index=True) if fold_results else pd.DataFrame()
