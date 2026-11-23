@@ -23,6 +23,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection
+from matplotlib.colors import to_rgb
 from matplotlib.gridspec import GridSpec
 from joblib import Parallel, delayed
 from scipy.signal import lfilter
@@ -35,6 +36,7 @@ from GridMaze.analysis.processing import get_distance_tuning_metrics_df as dtm
 from GridMaze.analysis.processing import get_lfp_aligned_spike_counts as lsc
 from GridMaze.analysis.theta_mod import theta_utils as tmu
 from GridMaze.analysis.theta_mod import distance_to_goal_decoder as tdd
+from GridMaze.analysis.theta_mod import distance_to_goal_tuning as dtt
 
 # %% Global Variables
 FS_LFP = lsc.FS_LFP  # Hz, also the resolution spikes are simulated at
@@ -545,18 +547,18 @@ def get_decoding_bias_df(seeds=range(8), phase_source="lfp", demean=True, n_jobs
     return bias * 100  # m -> cm
 
 
-def get_true_bias_df(seeds=range(8), max_distance=0.8, demean=True, n_jobs=-1, **params):
+def get_true_bias_df(seeds=range(8), min_distance=0, max_distance=0.8, demean=True, n_jobs=-1, **params):
     """
     Ground truth counterpart of get_decoding_bias_df: mean (represented - true) distance to goal in each true
-    theta phase bin, i.e. the decoding bias a perfect decoder would report. Uses the same samples as the
-    decoder (all distances < max_distance, including those near the goal where sweeps are cut short).
+    theta phase bin, i.e. the decoding bias a perfect decoder would report. Defaults use the same samples as
+    the decoder (all distances < max_distance, including those near the goal where sweeps are cut short).
     demean: subtract the mean across phases per seed.
     Returns df [seeds x theta phases] in cm.
     """
 
     def _process_seed(seed):
         data = simulate_data(get_params(**params), seed=seed)
-        return get_distance_offset_by_phase(data, min_distance=0, max_distance=max_distance)
+        return get_distance_offset_by_phase(data, min_distance=min_distance, max_distance=max_distance)
 
     seed_bias = Parallel(n_jobs=n_jobs)(delayed(_process_seed)(seed) for seed in seeds)
     bias = pd.DataFrame(dict(zip(seeds, seed_bias))).T.rename_axis(index="seed")
@@ -565,34 +567,137 @@ def get_true_bias_df(seeds=range(8), max_distance=0.8, demean=True, n_jobs=-1, *
     return bias * 100  # m -> cm
 
 
+# %% Analysis pipeline: distance tuning shifts
+# Minimal copy of the session level function in theta_mod/distance_to_goal_tuning.py (dtt) that works on
+# synthetic data dicts rather than session objects. The x-shift analysis itself is the real function.
+
+
+def get_theta_split_distance_tuning(data, phase_source="lfp", bin_spacing=0.04, max_distance=0.8):
+    """
+    Copy of the core of dtt.get_session_theta_split_distance_tuning_all_phases: distance to goal tuning curves
+    from spikes at each theta phase, and from the mean across theta phases.
+    Not needed here: cluster filtering (all synthetic clusters are distance tuned) and behavioural filtering.
+    max_distance is set directly (real data: 85th percentile of distances to goal).
+    Returns df [distance bin mids x (cluster, theta phase | "mean")].
+    """
+    behaviour_df = data["behaviour_df"][["trial", "distance_to_goal"]].reset_index(drop=True)
+    theta_spike_counts = get_theta_spike_counts_df(data, phase_source).reset_index(drop=True)
+    # get distance tuning from mean spikes across theta phases
+    mean_spikes = theta_spike_counts.spike_count.T.groupby(level=0).mean().T
+    mean_spikes.columns = pd.MultiIndex.from_tuples([("spike_count", c, "mean") for c in mean_spikes.columns])
+    # combine behaviour and spikes
+    behaviour_df.columns = pd.MultiIndex.from_tuples([(c, "", "") for c in behaviour_df.columns])
+    nav_spikes_df = pd.concat([behaviour_df, mean_spikes, theta_spike_counts], axis=1)
+    # bin distances to goal
+    metrics = ("distance_to_goal", "", "")
+    nav_spikes_df = nav_spikes_df[nav_spikes_df[metrics] < max_distance]
+    bins = convert._get_distance_bins(
+        binning_method="uniform",
+        n_distance_bins=int(max_distance / bin_spacing),
+        distance_metrics=None,
+        max_distance=max_distance,
+    )
+    nav_spikes_df.loc[:, ("distance_bin", "", "")] = pd.cut(
+        nav_spikes_df[metrics], bins=bins, include_lowest=True
+    ).to_numpy()
+    # get average rates at each distance over trials
+    grouped_df = nav_spikes_df.groupby(["trial", "distance_bin"]).spike_count
+    distance_occ = grouped_df.count() * (1 / FRAME_RATE)  # convert to seconds
+    distance_spikes = grouped_df.sum()
+    distance_theta_rates = distance_spikes / distance_occ
+    # average over trials
+    distance_theta_tuning = distance_theta_rates.groupby("distance_bin").spike_count.mean().sort_index(axis=1)
+    distance_theta_tuning.index = [c.mid for c in distance_theta_tuning.index]
+    return distance_theta_tuning.spike_count
+
+
+def get_tuning_shift_df(seeds=range(8), phase_source="lfp", shift=0.15, max_distance=0.8, n_jobs=-1, **params):
+    """
+    Optimal x-shift of the population distance tuning at each theta phase relative to the mean across phases
+    (dtt.get_opt_heatmap_x_shift_all_phases, as for real data) for synthetic sessions with different seeds
+    (= subjects), run in parallel over seeds.
+    -ve shift = cells fire as if the animal was closer to the goal (future), same sign as the decoding bias.
+    shift: max x-shift searched (m). Larger than the real analysis default (0.08) as synthetic sweeps move the
+    tuning curves by up to ~0.1 m from the mean; distances within `shift` of 0 / max_distance are not compared.
+    params: overrides to DEFAULT_PARAMS.
+    Returns df [seeds x theta phases] in cm, ready for tmu.plot_decoding_bias / tmu.test_theta_modulation.
+    """
+
+    def _process_seed(seed):
+        data = simulate_data(get_params(**params), seed=seed)
+        tuning_df = get_theta_split_distance_tuning(data, phase_source, max_distance=max_distance)
+        opt_x_shifts, phases = dtt.get_opt_heatmap_x_shift_all_phases(tuning_df, shift=shift)
+        return pd.Series(opt_x_shifts, index=phases)
+
+    seed_shifts = Parallel(n_jobs=n_jobs)(delayed(_process_seed)(seed) for seed in seeds)
+    shifts = pd.DataFrame(dict(zip(seeds, seed_shifts))).T.rename_axis(index="seed")
+    return shifts * 100  # m -> cm
+
+
 def plot_synthetic_decoding_bias(
-    bias_df, true_bias_df=None, color="darkblue", label="recovered", print_stats=True, ax=None
+    bias_df,
+    true_bias_df=None,
+    color="darkblue",
+    label="recovered",
+    ylabel="decoding bias (cm)\n(distance-to-goal)",
+    print_stats=True,
+    ax=None,
 ):
     """
-    Decoding bias along theta phase recovered from synthetic data (bias_df, see get_decoding_bias_df):
+    Bias along theta phase recovered from synthetic data (bias_df, see get_decoding_bias_df or
+    get_tuning_shift_df):
     mean (line) +/- SEM (shading) across seeds (no sinusoid fit drawn, as sawtooth sweeps are not sinusoidal).
     true_bias_df: optional ground truth to plot alongside (see get_true_bias_df).
     Stats are the same as for the real data (tmu.test_theta_modulation, seeds as subjects).
     """
+    return plot_synthetic_decoding_biases(
+        {label: bias_df}, true_bias_df, colors=[color], ylabel=ylabel, print_stats=print_stats, ax=ax
+    )
+
+
+def plot_synthetic_decoding_biases(
+    bias_dfs,
+    true_bias_df=None,
+    color="darkblue",
+    colors=None,
+    ylabel="decoding bias (cm)\n(distance-to-goal)",
+    print_stats=True,
+    ax=None,
+):
+    """
+    As plot_synthetic_decoding_bias but for several conditions on the same axis.
+    bias_dfs: {label: bias_df}, e.g. the ideal case followed by increasingly degraded conditions.
+    colors: one per condition. Default: shades of `color`, from full colour (first) to light (last).
+    """
     if ax is None:
         _, ax = plt.subplots(1, 1, figsize=(2.5, 2))
-    phases = bias_df.columns.values.astype(float)
+    if colors is None:
+        colors = _get_color_shades(color, len(bias_dfs))
     if true_bias_df is not None:
+        phases = true_bias_df.columns.values.astype(float)
         ax.plot(phases, true_bias_df.mean().values, color="silver", linewidth=1.5, label="true")
-    mean, sem = bias_df.mean().values, bias_df.sem().values
-    ax.fill_between(phases, mean - sem, mean + sem, color=color, alpha=0.3, linewidth=0)
-    ax.plot(phases, mean, color=color, linewidth=1.5, label=label)
+    for (label, bias_df), _color in zip(bias_dfs.items(), colors):
+        phases = bias_df.columns.values.astype(float)
+        mean, sem = bias_df.mean().values, bias_df.sem().values
+        ax.fill_between(phases, mean - sem, mean + sem, color=_color, alpha=0.3, linewidth=0)
+        ax.plot(phases, mean, color=_color, linewidth=1.5, label=label)
+        if print_stats:
+            print(label)
+            tmu.test_theta_modulation(bias_df)
     ax.axhline(0, color="k", linestyle="--", alpha=0.5)
     ax.spines[["top", "right"]].set_visible(False)
     ax.set_xticks(np.arange(-np.pi, np.pi + 0.1, np.pi / 2))
     ax.set_xticklabels(["-π", "-π/2", "0", "π/2", "π"])
     ax.set_xlabel("theta phase")
-    ax.set_ylabel("decoding bias (cm)\n(distance-to-goal)")
+    ax.set_ylabel(ylabel)
     ax.legend(frameon=False, fontsize=8)
-    if print_stats:
-        print(label)
-        tmu.test_theta_modulation(bias_df)
     return ax
+
+
+def _get_color_shades(color, n, lightest=0.7):
+    """n shades of color, from the colour itself to a light tint (blended `lightest` of the way to white)."""
+    rgb = np.array(to_rgb(color))
+    return [tuple(rgb + (1 - rgb) * blend) for blend in np.linspace(0, lightest, n)]
 
 
 # %% Plotting: do the synthetic data look sensible?
