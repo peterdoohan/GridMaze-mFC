@@ -129,3 +129,74 @@ def fit_transfer_regression(transfer_df, predictors=("allocentric", "old_role", 
     X = np.column_stack([np.ones(len(transfer_df)), transfer_df[list(predictors)].values])
     betas = np.linalg.lstsq(X, transfer_df.firing.values, rcond=None)[0][1:]
     return pd.Series(betas, index=list(predictors))
+
+
+# %% Statistics
+
+
+def get_bootstrap_df(matched_maps_df, n_bootstraps=10_000, n_shuffles=50, seed=0, **transfer_kwargs):
+    """
+    Bootstrap over animals of the transfer regression betas, averaged over both directions (maze_1 -> maze_2 and
+    maze_2 -> maze_1). Each sample draws animals with replacement and pools their neurons (repeats included). Its null
+    uses the same animals with maze B firing shuffled across neurons within each animal copy, averaged over n_shuffles
+    (n_shuffles=1 gives one shuffle per sample). Regressions are solved from per-neuron cross-products, so each is a
+    4 x 4 solve. transfer_kwargs go to get_transfer_df (e.g. heading_position_covariates).
+    Returns df [bootstraps x (condition, predictor)], condition real or shuffled.
+    """
+    rng = np.random.default_rng(seed)
+    predictors = ["allocentric", "old_role", "new_role"]
+    subjects = matched_maps_df.index.get_level_values("subject_ID").values
+    animals = np.unique(subjects)
+    neurons = {animal: np.where(subjects == animal)[0] for animal in animals}
+    # per direction and animal: summed X'X, summed X'y (real pairing) and X'y for every pair of neurons (n, m)
+    cross_products = []
+    for maze_A, maze_B in [("maze_1", "maze_2"), ("maze_2", "maze_1")]:
+        transfer_df = get_transfer_df(matched_maps_df, maze_A, maze_B, **transfer_kwargs)
+        X = transfer_df[predictors].values.reshape(len(matched_maps_df), -1, len(predictors))
+        X = np.concatenate([np.ones(X.shape[:2] + (1,)), X], axis=2)  # intercept
+        y = transfer_df.firing.values.reshape(len(matched_maps_df), -1)
+        XtX = {animal: np.einsum("nsi,nsj->ij", X[i], X[i]) for animal, i in neurons.items()}
+        Xty = {animal: np.einsum("nsi,ms->nmi", X[i], y[i]) for animal, i in neurons.items()}
+        cross_products.append((XtX, Xty))
+    rows = []
+    for _ in range(n_bootstraps):
+        drawn = rng.choice(animals, size=len(animals), replace=True)
+        real, shuffled = [], []
+        for XtX, Xty in cross_products:
+            A = sum(XtX[animal] for animal in drawn)
+            b_real = sum(np.einsum("nni->i", Xty[animal]) for animal in drawn)
+            b_shuffled = 0
+            for animal in drawn:  # an independent set of within-animal shuffles for each copy of an animal
+                n = len(neurons[animal])
+                perms = np.argsort(rng.random((n_shuffles, n)), axis=1)
+                b_shuffled = b_shuffled + Xty[animal][np.arange(n), perms].sum(axis=1).mean(axis=0)
+            real.append(np.linalg.solve(A, b_real)[1:])
+            shuffled.append(np.linalg.solve(A, b_shuffled)[1:])  # = mean of shuffled betas (linear in X'y)
+        rows.append([*np.mean(real, axis=0), *np.mean(shuffled, axis=0)])
+    columns = pd.MultiIndex.from_product([["real", "shuffled"], predictors], names=["condition", "predictor"])
+    return pd.DataFrame(rows, columns=columns).rename_axis("bootstrap")
+
+
+def get_bootstrap_stats(bootstrap_df, interval=95):
+    """
+    Per predictor (plus new_role - old_role): median and interval of real betas, median shuffled beta, and the paired
+    difference real - shuffled with its median, interval and one-sided p (fraction of bootstraps with difference <= 0).
+    Returns df [predictors x stats].
+    """
+    real, shuffled = bootstrap_df["real"].copy(), bootstrap_df["shuffled"].copy()
+    for df in (real, shuffled):
+        df["new_minus_old"] = df.new_role - df.old_role
+    difference = real - shuffled
+    low, high = (100 - interval) / 200, 1 - (100 - interval) / 200
+    return pd.DataFrame(
+        {
+            "real_median": real.median(),
+            "real_low": real.quantile(low),
+            "real_high": real.quantile(high),
+            "shuffled_median": shuffled.median(),
+            "difference_median": difference.median(),
+            "difference_low": difference.quantile(low),
+            "difference_high": difference.quantile(high),
+            "p": (difference <= 0).mean(),
+        }
+    )

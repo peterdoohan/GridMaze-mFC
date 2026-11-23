@@ -51,8 +51,11 @@ def get_pd_heatmaps_df(maze_name, save=False, verbose=False, n_jobs=-1):
     Index: cluster_unique_ID.
     Columns: 2-level MultiIndex — metadata at ("session_name", ""), ("subject_ID", ""),
              ("day_on_maze", ""), ("late_session", "") and PD pairs at (pos, dir).
-             PD values are RAW firing rates (NaNs intact, not normalised).
+             Computed here (save=True), PD values are RAW firing rates (NaNs intact, not normalised);
              NaN-fill and normalisation happen later in `fit_pd_bases`.
+    Note: the cached parquets (written 28 May 2026 by an earlier version) are already processed: unvisited
+    PDs are filled with the cluster mean and each row is normalised to sum to 1. Rescaling-invariant
+    analyses (correlations, z-scored maps) are unaffected; unvisited PDs can't be masked from the cache.
     """
     save_path = RESULTS_DIR / f"{maze_name}_pd_heatmaps.parquet"
     if not save and save_path.exists():
