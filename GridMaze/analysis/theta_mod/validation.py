@@ -13,7 +13,8 @@ from the goal, which should not be read as a claim about backward sweeps in posi
 The true generative theta process is known. The LFP is the true theta oscillation plus parameterised noise,
 and is the only theta signal the analysis pipeline gets to see.
 
-This file: synthetic data generation + plots to check the synthetic data look sensible.
+This file: synthetic data generation, plots to check the synthetic data look sensible, and the real
+theta-mod analysis pipeline run on the synthetic data (theta stratified spike counts -> readouts).
 See effect_sizes.py for what reduces the theta modulation that can be recovered from these data.
 """
 
@@ -23,12 +24,17 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection
 from matplotlib.gridspec import GridSpec
+from joblib import Parallel, delayed
 from scipy.signal import lfilter
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
 
+from GridMaze.analysis.core import convert
 from GridMaze.analysis.distance_to_goal import bases
 from GridMaze.analysis.processing import get_distance_tuning_metrics_df as dtm
 from GridMaze.analysis.processing import get_lfp_aligned_spike_counts as lsc
 from GridMaze.analysis.theta_mod import theta_utils as tmu
+from GridMaze.analysis.theta_mod import distance_to_goal_decoder as tdd
 
 # %% Global Variables
 FS_LFP = lsc.FS_LFP  # Hz, also the resolution spikes are simulated at
@@ -338,7 +344,7 @@ def get_lfp_phase_estimate(data, theta_snr=None, seed=0):
     return lsc.get_lfp_phase(lfp, freq_range=THETA_RANGE, N=4)
 
 
-def get_distance_offset_by_phase(data, phase=None, n_bins=12, min_distance=0.2):
+def get_distance_offset_by_phase(data, phase=None, n_bins=12, min_distance=0.2, max_distance=None):
     """
     Ground truth theta modulation of the distance code: mean (represented - true) distance to goal (m)
     in each theta phase bin, i.e. what a perfect readout of the population would recover.
@@ -347,6 +353,7 @@ def get_distance_offset_by_phase(data, phase=None, n_bins=12, min_distance=0.2):
     effect of phase estimation error).
     min_distance: only use samples further than this from the goal, where sweeps are not cut short by
     reaching the goal.
+    max_distance: only use samples closer than this to the goal (None = no limit).
     Returns Series indexed by phase bin centre.
     """
     theta_df = data["theta_df"]
@@ -354,6 +361,8 @@ def get_distance_offset_by_phase(data, phase=None, n_bins=12, min_distance=0.2):
     bin_edges, phase_bins = lsc.bin_lfp_phase(phase, n_bins=n_bins)
     offset = (theta_df.represented_distance - theta_df.distance_to_goal).values
     keep = theta_df.distance_to_goal.values > min_distance
+    if max_distance is not None:
+        keep &= theta_df.distance_to_goal.values < max_distance
     mean_offset = np.bincount(phase_bins[keep], weights=offset[keep], minlength=n_bins) / np.bincount(
         phase_bins[keep], minlength=n_bins
     )
@@ -365,12 +374,231 @@ def get_modulation_amplitude(offset_by_phase):
     return tmu.fit_sinusoid(offset_by_phase.index.values, offset_by_phase.values, fit_constant=True)["A"]
 
 
+# %% Analysis pipeline: theta stratified spike counts
+
+
+def get_theta_spike_counts_df(data, phase_source="lfp", n_bins=12):
+    """
+    Spike counts per frame x cluster x theta phase bin, same format as session.navigation_theta_spike_counts_df
+    and built with the same functions as the real data (processing/get_lfp_aligned_spike_counts.py).
+    phase_source:
+    - "lfp": theta phase extracted from the recorded LFP, as for real data
+    - "true": true generative theta phase (oracle, not available in real data)
+    """
+    if phase_source == "lfp":
+        phase = get_lfp_phase_estimate(data)
+    elif phase_source == "true":
+        phase = data["theta_df"].phase.values
+    else:
+        raise ValueError(f"phase_source {phase_source!r} not recognised. Use 'lfp' or 'true'.")
+    bin_edges, phase_bins = lsc.bin_lfp_phase(phase, n_bins=n_bins)
+    cluster_IDs = data["cluster_params_df"].cluster_ID.values
+    frame_times = data["behaviour_df"].time.values
+    lfp_times = data["theta_df"].time.values
+    spike_counts = lsc.count_spikes_per_phase_bin(
+        data["spike_times"], data["spike_clusters"], cluster_IDs, lfp_times, phase_bins, frame_times, n_bins
+    )
+    return lsc.phase_binned_spike_counts2df(spike_counts, cluster_IDs, bin_edges, frame_times)
+
+
+# %% Analysis pipeline: distance to goal decoding
+# Minimal copies of the session level functions in theta_mod/distance_to_goal_decoder.py (tdd) that work on
+# synthetic data dicts rather than session objects. Same steps and default parameters as the real analysis.
+
+
+def get_decoder_input_df(
+    data, phase_source="lfp", resolution=0.1, sum_spike_window=0.4, max_distance=0.8, bin_spacing=0.04
+):
+    """
+    Copy of the core of tdd.get_input_data: per (downsampled) frame behaviour, distance bins and theta phase
+    resolved spike counts. Not needed here: cluster filtering and behavioural filtering (the synthetic animal
+    is always navigating + moving).
+    """
+    behaviour_df = data["behaviour_df"][["time", "trial", "distance_to_goal"]].reset_index(drop=True)
+    spike_counts_df = get_theta_spike_counts_df(data, phase_source).reset_index(drop=True)
+    # rolling sum over spike window
+    sum_frames = int(sum_spike_window * FRAME_RATE)
+    spike_counts_df = spike_counts_df.rolling(window=sum_frames, center=True).sum().fillna(0).astype(int)
+    # align column depth and merge behavioural + spike dfs
+    behaviour_df.columns = pd.MultiIndex.from_tuples([(col, "", "") for col in behaviour_df.columns])
+    input_df = pd.concat([behaviour_df, spike_counts_df], axis=1)
+    # temporal downsample by stride
+    every_n_frames = int(resolution * FRAME_RATE)
+    input_df = input_df.iloc[::every_n_frames].reset_index(drop=True)
+    # filter outlier distances + distance binning
+    metric = ("distance_to_goal", "", "")
+    input_df = input_df[input_df[metric] < max_distance]
+    bins = convert._get_distance_bins(
+        binning_method="uniform",
+        n_distance_bins=int(max_distance / bin_spacing),
+        distance_metrics=None,
+        max_distance=max_distance,
+    )
+    input_df.loc[:, ("distance_bin", "", "")] = pd.cut(input_df[metric], bins=bins, include_lowest=True).to_numpy()
+    input_df.loc[:, ("distance_bin_mid", "", "")] = input_df.distance_bin.apply(lambda x: x.mid).astype(float)
+    observed_mids = sorted(input_df[("distance_bin_mid", "", "")].dropna().unique())
+    mid_to_id = {m: i for i, m in enumerate(observed_mids)}
+    input_df.loc[:, ("distance_bin_id", "", "")] = input_df[("distance_bin_mid", "", "")].map(mid_to_id).astype(int)
+    return input_df
+
+
+def get_theta_mod_distance_error(
+    data,
+    phase_source="lfp",
+    n_folds=16,
+    C=1,
+    sqrt_spikes=True,
+    normalise_X=True,
+    output="weighted",
+    resolution=0.1,
+    sum_spike_window=0.4,
+    max_distance=0.8,
+    bin_spacing=0.04,
+):
+    """
+    Copy of the core of tdd.get_session_theta_mod_distance_error. Per CV fold (over trials): train a phase
+    agnostic distance decoder on mean spike counts across theta phases, then test on spikes at each theta
+    phase. Returns a long df of per-sample decoding errors.
+
+    Sign convention: signed_error = y_pred_dist - true_dist
+      +ve bias = decoder predicts location further from goal (past)
+      -ve bias = decoder predicts location closer to goal (future)
+    """
+    # 1. load + bin
+    input_df = get_decoder_input_df(data, phase_source, resolution, sum_spike_window, max_distance, bin_spacing)
+    distance_bin_mids = np.array(sorted(input_df.distance_bin_mid.unique()))
+    theta_phases = input_df.spike_count.columns.get_level_values(1).unique().astype(float)
+
+    # 2. CV folds over trials (random split, as folds.get_folds_df with goal_stratified=False)
+    trials = np.random.default_rng(0).permutation(input_df.trial.unique())
+    test_trial_folds = np.array_split(trials, n_folds)
+
+    # 3. fold loop: train on phase-avg, test per phase
+    results = []
+    for fold, test_trials in enumerate(test_trial_folds):
+        test_mask = input_df.trial.isin(test_trials)
+        train_df, test_df = input_df[~test_mask], input_df[test_mask]
+
+        # fit phase-agnostic decoder
+        X_train = tdd._prepare_X(train_df, phase=None, sqrt=sqrt_spikes)
+        scaler = StandardScaler().fit(X_train) if normalise_X else None
+        if scaler is not None:
+            X_train = scaler.transform(X_train)
+        y_train = train_df.distance_bin_id.values
+        decoder = LogisticRegression(C=C, random_state=0, max_iter=10_000, class_weight="balanced").fit(
+            X_train, y_train
+        )
+
+        # phase-agnostic baseline on held-out samples
+        X_test_mean = tdd._prepare_X(test_df, phase=None, sqrt=sqrt_spikes)
+        if scaler is not None:
+            X_test_mean = scaler.transform(X_test_mean)
+        true_dist = distance_bin_mids[test_df.distance_bin_id.values]
+        baseline_pred_dist = tdd._decode_distance(decoder, X_test_mean, distance_bin_mids, output=output)
+
+        # per-test-sample behavioural metadata
+        res_base = pd.DataFrame(
+            {
+                "time": test_df[("time", "", "")].to_numpy(),
+                "trial": test_df[("trial", "", "")].to_numpy(),
+                "distance_to_goal": test_df[("distance_to_goal", "", "")].to_numpy(),
+                "distance_bin_mid": test_df[("distance_bin_mid", "", "")].to_numpy().astype(float),
+            },
+            index=test_df.index,
+        )
+        res_base["fold_baseline_mae"] = float(np.mean(np.abs(baseline_pred_dist - true_dist)))
+
+        # test at each theta phase
+        for phase in theta_phases:
+            X_phase = tdd._prepare_X(test_df, phase=phase, sqrt=sqrt_spikes)
+            if scaler is not None:
+                X_phase = scaler.transform(X_phase)
+            y_pred_dist = tdd._decode_distance(decoder, X_phase, distance_bin_mids, output=output)
+            res = res_base.copy()
+            res["theta_phase"] = float(phase)
+            res["fold"] = fold
+            res["signed_error"] = y_pred_dist - true_dist  # +ve = further than truth (past)
+            results.append(res)
+
+    return pd.concat(results).reset_index(drop=True)
+
+
+def get_decoding_bias_df(seeds=range(8), phase_source="lfp", demean=True, n_jobs=-1, verbose=False, **params):
+    """
+    Distance decoding bias along theta phase for synthetic sessions with different seeds (= subjects),
+    run in parallel over seeds.
+    params: overrides to DEFAULT_PARAMS.
+    demean: subtract the mean across phases per seed (as tdd.plot_theta_mod_distance_error).
+    Returns df [seeds x theta phases] in cm, ready for tmu.plot_decoding_bias / tmu.test_theta_modulation.
+    """
+
+    def _process_seed(seed):
+        if verbose:
+            print(f"seed {seed}")
+        error_df = get_theta_mod_distance_error(simulate_data(get_params(**params), seed=seed), phase_source)
+        return error_df.groupby("theta_phase").signed_error.mean()
+
+    seed_bias = Parallel(n_jobs=n_jobs)(delayed(_process_seed)(seed) for seed in seeds)
+    bias = pd.DataFrame(dict(zip(seeds, seed_bias))).T.rename_axis(index="seed")
+    if demean:
+        bias = bias.sub(bias.mean(axis=1), axis=0)
+    return bias * 100  # m -> cm
+
+
+def get_true_bias_df(seeds=range(8), max_distance=0.8, demean=True, n_jobs=-1, **params):
+    """
+    Ground truth counterpart of get_decoding_bias_df: mean (represented - true) distance to goal in each true
+    theta phase bin, i.e. the decoding bias a perfect decoder would report. Uses the same samples as the
+    decoder (all distances < max_distance, including those near the goal where sweeps are cut short).
+    demean: subtract the mean across phases per seed.
+    Returns df [seeds x theta phases] in cm.
+    """
+
+    def _process_seed(seed):
+        data = simulate_data(get_params(**params), seed=seed)
+        return get_distance_offset_by_phase(data, min_distance=0, max_distance=max_distance)
+
+    seed_bias = Parallel(n_jobs=n_jobs)(delayed(_process_seed)(seed) for seed in seeds)
+    bias = pd.DataFrame(dict(zip(seeds, seed_bias))).T.rename_axis(index="seed")
+    if demean:
+        bias = bias.sub(bias.mean(axis=1), axis=0)
+    return bias * 100  # m -> cm
+
+
+def plot_synthetic_decoding_bias(
+    bias_df, true_bias_df=None, color="darkblue", label="recovered", print_stats=True, ax=None
+):
+    """
+    Decoding bias along theta phase recovered from synthetic data (bias_df, see get_decoding_bias_df):
+    mean (line) +/- SEM (shading) across seeds (no sinusoid fit drawn, as sawtooth sweeps are not sinusoidal).
+    true_bias_df: optional ground truth to plot alongside (see get_true_bias_df).
+    Stats are the same as for the real data (tmu.test_theta_modulation, seeds as subjects).
+    """
+    if ax is None:
+        _, ax = plt.subplots(1, 1, figsize=(2.5, 2))
+    phases = bias_df.columns.values.astype(float)
+    if true_bias_df is not None:
+        ax.plot(phases, true_bias_df.mean().values, color="silver", linewidth=1.5, label="true")
+    mean, sem = bias_df.mean().values, bias_df.sem().values
+    ax.fill_between(phases, mean - sem, mean + sem, color=color, alpha=0.3, linewidth=0)
+    ax.plot(phases, mean, color=color, linewidth=1.5, label=label)
+    ax.axhline(0, color="k", linestyle="--", alpha=0.5)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.set_xticks(np.arange(-np.pi, np.pi + 0.1, np.pi / 2))
+    ax.set_xticklabels(["-π", "-π/2", "0", "π/2", "π"])
+    ax.set_xlabel("theta phase")
+    ax.set_ylabel("decoding bias (cm)\n(distance-to-goal)")
+    ax.legend(frameon=False, fontsize=8)
+    if print_stats:
+        print(label)
+        tmu.test_theta_modulation(bias_df)
+    return ax
+
+
 # %% Plotting: do the synthetic data look sensible?
 
 
-def plot_synthetic_experiment(
-    data, trial=1, trial_fractions=(0.1, 0.5, 0.9), cmap="cool", colorbar=True, axes=None
-):
+def plot_synthetic_experiment(data, trial=1, trial_fractions=(0.1, 0.5, 0.9), cmap="cool", colorbar=True, axes=None):
     """
     Schematic of the synthetic experiment: one theta sweep at the beginning, middle and end of a trial
     (one row each, labelled with session time). Silver bar = linear track, yellow dot = current goal,
@@ -426,7 +654,9 @@ def _get_example_cycles(trial_df, trial_fractions):
     """Theta cycles (with a sweep toward the goal) closest to the given fractions of the way through a trial."""
     to_goal_df = trial_df[trial_df.sweep_to_goal]
     t0, t1 = trial_df.time.iloc[0], trial_df.time.iloc[-1]
-    return [to_goal_df.cycle.values[np.abs(to_goal_df.time.values - (t0 + f * (t1 - t0))).argmin()] for f in trial_fractions]
+    return [
+        to_goal_df.cycle.values[np.abs(to_goal_df.time.values - (t0 + f * (t1 - t0))).argmin()] for f in trial_fractions
+    ]
 
 
 def _plot_phase_coloured_line(x, y, phase, cmap, linewidth, ax, zorder=3):
