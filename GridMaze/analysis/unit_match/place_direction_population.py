@@ -3,15 +3,13 @@ Do neurons matched across mazes keep their tuning to maze structure when the str
 maze_2, about half the dead ends and decision points move, so some place-directions keep their location but change
 their structural role (e.g. a corridor that led to a dead end now leads to a junction). For each matched neuron we fit
 its maze A place-direction map with rule-generated structural features (maze/structural_features.py), then predict its
-maze B map three ways on the place-directions shared by both mazes:
-    - allocentric: its maze A rate at the same place-direction
-    - old role: its fitted structural map in maze A, at the same place-direction
-    - new role: the same structural weights applied to maze B's features
-Old and new role are equally smooth and differ only in which maze's layout they use. A pooled regression of maze B
-maps on the three predictions asks whether structural tuning is re-expressed on the new layout (new role weight),
-over and above allocentric carry-over. Significance comes from a bootstrap over animals with neuron identity shuffled
-within animal as the null. The rooms maze is left out: its towers inside rooms have 3-4 exits without being real
-decision points, and it has no dead ends.
+maze B map two ways on the place-directions shared by both mazes:
+    - allocentric: its maze A rate at the same place-direction (its map kept in place)
+    - new role: its maze A structural weights applied to maze B's features (its structural tuning on the new layout)
+A pooled regression of maze B maps on both predictions asks whether structural tuning is re-expressed on the new
+layout (new role weight), over and above allocentric carry-over. Significance comes from a bootstrap over animals,
+with neuron identity shuffled within animal as the null. The rooms maze is left out: its towers inside rooms have 3-4
+exits without being real decision points, and it has no dead ends.
 In this file: matched maps (tracked neurons), the transfer regression, bootstrap statistics and plotting.
 Cell-level remapping (cross-maze map correlations) is in place_direction.py.
 @peterdoohan
@@ -81,13 +79,13 @@ def get_transfer_df(
     matched_maps_df, maze_A="maze_1", maze_B="maze_2", length_scale=1.5, alpha=1.0, heading_position_covariates=False
 ):
     """
-    Allocentric, old role and new role predictions of each matched neuron's maze B map, on the place-directions shared
-    by both mazes (see module docstring). Maps are z-scored per neuron, structural weights come from a ridge fit of the
+    Allocentric and new role predictions of each matched neuron's maze B map, on the place-directions shared by both
+    mazes (see module docstring). Maps are z-scored per neuron, structural weights come from a ridge fit of the
     maze A map on standardised features (alpha), and maze B firing and predictions are z-scored per neuron over the
     shared place-directions. With heading_position_covariates, heading and position (sf.get_heading_position_df) are
     also in the maze A fit (and dropped from the predictions), and are regressed out of maze B firing and predictions
     per neuron.
-    Returns df [neurons x shared place-directions (long)] with columns firing, allocentric, old_role, new_role, index
+    Returns df [neurons x shared place-directions (long)] with columns firing, allocentric, new_role, index
     (subject_ID, track, maze_position, direction).
     """
     maps = {maze: matched_maps_df[maze] for maze in (maze_A, maze_B)}
@@ -109,7 +107,6 @@ def get_transfer_df(
     columns = {
         "firing": Z[maze_B][shared].values,
         "allocentric": Z[maze_A][shared].values,
-        "old_role": (((features[maze_A].loc[shared, keep] - mean) / sd).values @ weights.T).T,
         "new_role": (((features[maze_B].loc[shared, keep] - mean) / sd).values @ weights.T).T,
     }
     if heading_position_covariates:  # regress heading and position out of each neuron's firing and predictions
@@ -124,7 +121,7 @@ def get_transfer_df(
     return pd.DataFrame({name: zscore(M, axis=1).ravel() for name, M in columns.items()}, index=index)
 
 
-def fit_transfer_regression(transfer_df, predictors=("allocentric", "old_role", "new_role")):
+def fit_transfer_regression(transfer_df, predictors=("allocentric", "new_role")):
     """Pooled OLS (with intercept) of maze B firing on the predictions, over all neurons and place-directions."""
     X = np.column_stack([np.ones(len(transfer_df)), transfer_df[list(predictors)].values])
     betas = np.linalg.lstsq(X, transfer_df.firing.values, rcond=None)[0][1:]
@@ -134,58 +131,46 @@ def fit_transfer_regression(transfer_df, predictors=("allocentric", "old_role", 
 # %% Statistics
 
 
-def get_bootstrap_df(matched_maps_df, n_bootstraps=10_000, n_shuffles=50, seed=0, **transfer_kwargs):
+def get_bootstrap_df(matched_maps_df, n_bootstraps=10_000, seed=0, **transfer_kwargs):
     """
     Bootstrap over animals of the transfer regression betas, averaged over both directions (maze_1 -> maze_2 and
-    maze_2 -> maze_1). Each sample draws animals with replacement and pools their neurons (repeats included). Its null
-    uses the same animals with maze B firing shuffled across neurons within each animal copy, averaged over n_shuffles
-    (n_shuffles=1 gives one shuffle per sample). Regressions are solved from per-neuron cross-products, so each is a
-    4 x 4 solve. transfer_kwargs go to get_transfer_df (e.g. heading_position_covariates).
+    maze_2 -> maze_1). Each sample draws animals with replacement, pools their neurons (repeats included) and fits
+    fit_transfer_regression. Its paired null refits the same sample with maze B firing shuffled across neurons within
+    each animal copy. transfer_kwargs go to get_transfer_df (e.g. heading_position_covariates).
     Returns df [bootstraps x (condition, predictor)], condition real or shuffled.
     """
     rng = np.random.default_rng(seed)
-    predictors = ["allocentric", "old_role", "new_role"]
-    subjects = matched_maps_df.index.get_level_values("subject_ID").values
-    animals = np.unique(subjects)
-    neurons = {animal: np.where(subjects == animal)[0] for animal in animals}
-    # per direction and animal: summed X'X, summed X'y (real pairing) and X'y for every pair of neurons (n, m)
-    cross_products = []
-    for maze_A, maze_B in [("maze_1", "maze_2"), ("maze_2", "maze_1")]:
-        transfer_df = get_transfer_df(matched_maps_df, maze_A, maze_B, **transfer_kwargs)
-        X = transfer_df[predictors].values.reshape(len(matched_maps_df), -1, len(predictors))
-        X = np.concatenate([np.ones(X.shape[:2] + (1,)), X], axis=2)  # intercept
-        y = transfer_df.firing.values.reshape(len(matched_maps_df), -1)
-        XtX = {animal: np.einsum("nsi,nsj->ij", X[i], X[i]) for animal, i in neurons.items()}
-        Xty = {animal: np.einsum("nsi,ms->nmi", X[i], y[i]) for animal, i in neurons.items()}
-        cross_products.append((XtX, Xty))
+    directions = [("maze_1", "maze_2"), ("maze_2", "maze_1")]
+    transfer_dfs = [get_transfer_df(matched_maps_df, *direction, **transfer_kwargs) for direction in directions]
+    animals = matched_maps_df.index.get_level_values("subject_ID").unique()
+    n_states = len(transfer_dfs[0]) // len(matched_maps_df)  # shared place-directions per neuron
+    by_animal = [
+        {animal: df.xs(animal, level="subject_ID", drop_level=False) for animal in animals} for df in transfer_dfs
+    ]
     rows = []
     for _ in range(n_bootstraps):
         drawn = rng.choice(animals, size=len(animals), replace=True)
         real, shuffled = [], []
-        for XtX, Xty in cross_products:
-            A = sum(XtX[animal] for animal in drawn)
-            b_real = sum(np.einsum("nni->i", Xty[animal]) for animal in drawn)
-            b_shuffled = 0
-            for animal in drawn:  # an independent set of within-animal shuffles for each copy of an animal
-                n = len(neurons[animal])
-                perms = np.argsort(rng.random((n_shuffles, n)), axis=1)
-                b_shuffled = b_shuffled + Xty[animal][np.arange(n), perms].sum(axis=1).mean(axis=0)
-            real.append(np.linalg.solve(A, b_real)[1:])
-            shuffled.append(np.linalg.solve(A, b_shuffled)[1:])  # = mean of shuffled betas (linear in X'y)
+        for animal_dfs in by_animal:
+            sample_df = pd.concat([animal_dfs[animal] for animal in drawn])
+            real.append(fit_transfer_regression(sample_df))
+            # null: shuffle maze B firing across neurons within each animal copy
+            firing = [animal_dfs[animal].firing.values.reshape(-1, n_states) for animal in drawn]
+            shuffled_firing = np.concatenate([f[rng.permutation(len(f))].ravel() for f in firing])
+            shuffled.append(fit_transfer_regression(sample_df.assign(firing=shuffled_firing)))
         rows.append([*np.mean(real, axis=0), *np.mean(shuffled, axis=0)])
+    predictors = list(real[0].index)
     columns = pd.MultiIndex.from_product([["real", "shuffled"], predictors], names=["condition", "predictor"])
     return pd.DataFrame(rows, columns=columns).rename_axis("bootstrap")
 
 
 def get_bootstrap_stats(bootstrap_df, interval=95):
     """
-    Per predictor (plus new_role - old_role): median and interval of real betas, median shuffled beta, and the paired
-    difference real - shuffled with its median, interval and one-sided p (fraction of bootstraps with difference <= 0).
+    Per predictor: median and interval of real betas, median shuffled beta, and the paired difference real - shuffled
+    with its median, interval and one-sided p (fraction of bootstraps with difference <= 0).
     Returns df [predictors x stats].
     """
-    real, shuffled = bootstrap_df["real"].copy(), bootstrap_df["shuffled"].copy()
-    for df in (real, shuffled):
-        df["new_minus_old"] = df.new_role - df.old_role
+    real, shuffled = bootstrap_df["real"], bootstrap_df["shuffled"]
     difference = real - shuffled
     low, high = (100 - interval) / 200, 1 - (100 - interval) / 200
     return pd.DataFrame(
