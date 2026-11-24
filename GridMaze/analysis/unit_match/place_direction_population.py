@@ -19,11 +19,18 @@ Cell-level remapping (cross-maze map correlations) is in place_direction.py.
 import numpy as np
 import pandas as pd
 import networkx as nx
+from matplotlib import pyplot as plt
+from matplotlib.gridspec import GridSpec
+from matplotlib.patches import Patch
 from scipy.stats import zscore
 from sklearn.linear_model import Ridge
 
 from GridMaze.maze import representations as mr
+from GridMaze.maze import plotting as mp
 from GridMaze.maze import structural_features as sf
+from GridMaze.analysis.core import get_sessions as gs
+from GridMaze.analysis.core import filter as filt
+from GridMaze.analysis.neGLM import get_input_data as gid
 from GridMaze.analysis.place_direction import bases as pdb
 from GridMaze.analysis.unit_match import get_across_maze_matches as umm
 
@@ -72,60 +79,200 @@ def get_matched_maps_df(maze_pair=("maze_1", "maze_2"), min_split_half_corr=0.3)
     return matched_maps_df.sort_index(axis=1)
 
 
+# %% Speed maps
+
+
+def get_speed_maps_df(subject_IDs, maze_pair=("maze_1", "maze_2")):
+    """
+    Mean running speed at each place-direction for each animal and maze, over the days used for unit matching
+    (umm.MAZE_PAIR2VALID_DAYS), with the frame filters of the place-direction heatmaps (navigation, moving, not at goal,
+    within 30 steps of goal). Speed comes from the smoothed centroid position (neGLM/get_input_data.py). Sessions are
+    loaded one at a time (serially: importing the preprocessing code in parallel workers clashes on a temp file).
+    Unvisited place-directions are filled with the map mean.
+    Returns df [animals x (maze, maze_position, direction)], index subject_ID.
+    """
+    valid_days = umm.MAZE_PAIR2VALID_DAYS[f"{maze_pair[0]}.{maze_pair[1]}"]
+    rows = []
+    for subject_ID in subject_IDs:
+        maps = []
+        for maze in maze_pair:
+            speed_sums = []
+            for day_on_maze in valid_days[maze]:
+                try:
+                    session = gs.get_maze_sessions(
+                        subject_IDs=[subject_ID],
+                        maze_names=[maze],
+                        days_on_maze=[day_on_maze],
+                        with_data=["navigation_df"],
+                    )
+                except FileNotFoundError:  # no session on this day
+                    continue
+                navigation_df = session.navigation_df.copy()
+                navigation_df[("speed", "")] = gid._get_smoothed_movement_variables(navigation_df)[0]
+                navigation_df = filt.filter_navigation_rates_df(navigation_df, max_steps_to_goal=30)
+                position = navigation_df[("maze_position", "simple")]
+                direction = navigation_df[("cardinal_movement_direction", "")]
+                speed_sums.append(navigation_df[("speed", "")].groupby([position, direction]).agg(["sum", "count"]))
+            total = pd.concat(speed_sums).groupby(level=[0, 1]).sum()
+            simple_maze = mr.get_simple_maze(maze)
+            place_directions = pd.MultiIndex.from_tuples(sorted(mr.get_maze_place_direction_pairs(simple_maze)))
+            speed_map = (total["sum"] / total["count"]).reindex(place_directions)
+            maps.append(speed_map.fillna(speed_map.mean()))
+        rows.append(pd.concat(maps, keys=maze_pair))
+    speed_maps_df = pd.DataFrame(rows, index=pd.Index(subject_IDs, name="subject_ID"))
+    speed_maps_df.columns.names = ["maze", "maze_position", "direction"]
+    return speed_maps_df
+
+
 # %% Transfer regression
 
 
-def get_transfer_df(
-    matched_maps_df, maze_A="maze_1", maze_B="maze_2", length_scale=1.5, alpha=1.0, heading_position_covariates=False
+def _get_covariates_df(maze, place_directions, subject_ID, heading_position_covariates=False, speed_maps_df=None):
+    """
+    Nuisance covariates over place_directions of one maze: heading and position (sf.get_heading_position_df) and/or
+    the animal's speed map. Returns df [place-directions x covariates], no columns if neither is used.
+    """
+    covariates = []
+    if heading_position_covariates:
+        covariates.append(sf.get_heading_position_df(mr.get_simple_maze(maze)).loc[place_directions])
+    if speed_maps_df is not None:
+        covariates.append(speed_maps_df.loc[subject_ID, maze].loc[place_directions].rename("speed"))
+    return pd.concat(covariates, axis=1) if covariates else pd.DataFrame(index=place_directions)
+
+
+def get_structural_maps_df(
+    matched_maps_df,
+    maze_A="maze_1",
+    maze_B="maze_2",
+    length_scale=1.5,
+    alpha=1.0,
+    heading_position_covariates=False,
+    speed_maps_df=None,
+    by_feature=False,
 ):
     """
-    Allocentric and new role predictions of each matched neuron's maze B map, on the place-directions shared by both
-    mazes (see module docstring). Maps are z-scored per neuron, structural weights come from a ridge fit of the
-    maze A map on standardised features (alpha), and maze B firing and predictions are z-scored per neuron over the
-    shared place-directions. With heading_position_covariates, heading and position (sf.get_heading_position_df) are
-    also in the maze A fit (and dropped from the predictions), and are regressed out of maze B firing and predictions
-    per neuron.
-    Returns df [neurons x shared place-directions (long)] with columns firing, allocentric, new_role, index
-    (subject_ID, track, maze_position, direction).
+    Structural part of each matched neuron's tuning: ridge weights (alpha) of its z-scored maze A map on structural
+    features (standardised with maze A's mean and sd, features present in both mazes), applied to the features of both
+    mazes. The maze A columns are the structural fit, the maze B columns the same tuning on the new layout. Covariates
+    (heading and position, and/or each animal's speed map from get_speed_maps_df) are also in the fit and left out of
+    the maps; fits are run per animal because speed maps differ between animals. With by_feature, each feature's part
+    of the maps (its weight x its standardised values) is returned separately; the parts sum to the maps.
+    Returns df [neurons x (maze, maze_position, direction)], same layout as matched_maps_df, with (landmark, flow) as
+    extra leading column levels if by_feature.
     """
     maps = {maze: matched_maps_df[maze] for maze in (maze_A, maze_B)}
-    simple_mazes = {maze: mr.get_simple_maze(maze) for maze in (maze_A, maze_B)}
     features = {
-        maze: sf.get_structural_features_df(simple_mazes[maze], length_scale).loc[maps[maze].columns] for maze in maps
+        maze: sf.get_structural_features_df(mr.get_simple_maze(maze), length_scale).loc[maps[maze].columns]
+        for maze in maps
     }
     keep = features[maze_A].columns[(features[maze_A].std() > 0) & (features[maze_B].std() > 0)]
     mean, sd = features[maze_A][keep].mean(), features[maze_A][keep].std()
-    # structural weights from the maze A maps
     X_A = (features[maze_A][keep] - mean) / sd
-    if heading_position_covariates:
-        covariates_A = sf.get_heading_position_df(simple_mazes[maze_A]).loc[X_A.index]
-        X_A = pd.concat([X_A, (covariates_A - covariates_A.mean()) / covariates_A.std()], axis=1)
-    Z = {maze: pd.DataFrame(zscore(maps[maze].values, axis=1), columns=maps[maze].columns) for maze in maps}
-    weights = Ridge(alpha=alpha).fit(X_A.values, Z[maze_A].values.T).coef_[:, : len(keep)]  # [neurons x features]
-    # predictions on the shared place-directions
-    shared = maps[maze_A].columns.intersection(maps[maze_B].columns)
-    columns = {
-        "firing": Z[maze_B][shared].values,
-        "allocentric": Z[maze_A][shared].values,
-        "new_role": (((features[maze_B].loc[shared, keep] - mean) / sd).values @ weights.T).T,
+    Z_A = zscore(maps[maze_A].values, axis=1)
+    subjects = matched_maps_df.index.get_level_values("subject_ID")
+    weights = np.zeros((len(matched_maps_df), len(keep)))
+    for subject_ID in subjects.unique():
+        covariates = _get_covariates_df(maze_A, X_A.index, subject_ID, heading_position_covariates, speed_maps_df)
+        X = pd.concat([X_A, (covariates - covariates.mean()) / covariates.std()], axis=1)
+        rows = subjects == subject_ID
+        weights[rows] = Ridge(alpha=alpha).fit(X.values, Z_A[rows].T).coef_[:, : len(keep)]
+    standardised = {maze: (features[maze][keep] - mean) / sd for maze in maps}
+    if by_feature:  # each feature's weight x its standardised values, per maze -> [neurons x place-directions]
+        structural_maps = {
+            (*feature, maze): pd.DataFrame(
+                np.outer(weights[:, k], standardised[maze][feature]), columns=maps[maze].columns
+            )
+            for k, feature in enumerate(keep)
+            for maze in maps
+        }
+        structural_maps_df = pd.concat(structural_maps, axis=1)
+        structural_maps_df.columns.names = ["landmark", "flow", "maze", "maze_position", "direction"]
+    else:  # weights x standardised features of each maze -> [neurons x place-directions]
+        structural_maps_df = pd.concat([standardised[maze] @ weights.T for maze in maps], keys=list(maps)).T
+        structural_maps_df.columns.names = ["maze", "maze_position", "direction"]
+    structural_maps_df.index = matched_maps_df.index
+    return structural_maps_df
+
+
+def get_transfer_df(
+    matched_maps_df,
+    maze_A="maze_1",
+    maze_B="maze_2",
+    heading_position_covariates=False,
+    speed_maps_df=None,
+    split_features=False,
+    **kwargs,
+):
+    """
+    Allocentric and new role predictions of each matched neuron's maze B map, on the place-directions shared by both
+    mazes (see module docstring). Allocentric is the z-scored maze A map, new role the maze B columns of
+    get_structural_maps_df (kwargs: length_scale, alpha). Covariates (heading and position, and/or the animal's speed
+    map) are also in the structural fit, and are regressed out of maze B firing and predictions per neuron. Firing and
+    predictions are then z-scored per neuron over the shared place-directions. With split_features, the new role
+    prediction is replaced by each feature's part of it (new_role.<landmark>.<flow>), centred and scaled by the sd of
+    their sum, so the parts add up to the z-scored new role prediction (equal weights on all parts = the unsplit model).
+    Returns df [neurons x shared place-directions (long)] with columns firing, allocentric and new_role (or its parts),
+    index (subject_ID, track, maze_position, direction).
+    """
+    structural_maps_df = get_structural_maps_df(
+        matched_maps_df,
+        maze_A,
+        maze_B,
+        heading_position_covariates=heading_position_covariates,
+        speed_maps_df=speed_maps_df,
+        by_feature=split_features,
+        **kwargs,
+    )
+    Z = {
+        maze: pd.DataFrame(zscore(matched_maps_df[maze].values, axis=1), columns=matched_maps_df[maze].columns)
+        for maze in (maze_A, maze_B)
     }
-    if heading_position_covariates:  # regress heading and position out of each neuron's firing and predictions
-        covariates = sf.get_heading_position_df(simple_mazes[maze_B]).loc[shared].values
-        covariates = np.column_stack([np.ones(len(shared)), covariates])
+    shared = Z[maze_A].columns.intersection(Z[maze_B].columns)
+    columns = {
+        "firing": Z[maze_B][shared].to_numpy(copy=True),
+        "allocentric": Z[maze_A][shared].to_numpy(copy=True),
+    }
+    if split_features:
+        feature_order = structural_maps_df.columns.droplevel([2, 3, 4]).unique()
+        structural_maps_df = structural_maps_df.sort_index(axis=1)  # sorted columns for fast lookups
+        for landmark, flow in feature_order:
+            part = structural_maps_df[(landmark, flow, maze_B)][shared]
+            columns[f"new_role.{landmark}.{flow}"] = part.to_numpy(copy=True)
+    else:
+        columns["new_role"] = structural_maps_df[maze_B][shared].to_numpy(copy=True)
+    # regress covariates out of each neuron's firing and predictions (per animal, as speed maps differ)
+    subjects = matched_maps_df.index.get_level_values("subject_ID")
+    for subject_ID in subjects.unique():
+        covariates = _get_covariates_df(maze_B, shared, subject_ID, heading_position_covariates, speed_maps_df)
+        if covariates.shape[1] == 0:
+            continue
+        covariates = np.column_stack([np.ones(len(shared)), covariates.values])
         residualiser = np.eye(len(shared)) - covariates @ np.linalg.pinv(covariates)
-        columns = {name: M @ residualiser.T for name, M in columns.items()}
+        rows = subjects == subject_ID
+        for M in columns.values():
+            M[rows] = M[rows] @ residualiser.T
     index = pd.MultiIndex.from_tuples(
         [(*neuron, *place_direction) for neuron in matched_maps_df.index for place_direction in shared],
         names=["subject_ID", "track", "maze_position", "direction"],
     )
-    return pd.DataFrame({name: zscore(M, axis=1).ravel() for name, M in columns.items()}, index=index)
+    parts = [name for name in columns if name.startswith("new_role.")]
+    parts_sd = sum(columns[name] for name in parts).std(axis=1, keepdims=True) if parts else None
+    values = {
+        name: (M - M.mean(axis=1, keepdims=True)) / parts_sd if name in parts else zscore(M, axis=1)
+        for name, M in columns.items()
+    }
+    return pd.DataFrame({name: M.ravel() for name, M in values.items()}, index=index)
 
 
-def fit_transfer_regression(transfer_df, predictors=("allocentric", "new_role")):
-    """Pooled OLS (with intercept) of maze B firing on the predictions, over all neurons and place-directions."""
-    X = np.column_stack([np.ones(len(transfer_df)), transfer_df[list(predictors)].values])
+def fit_transfer_regression(transfer_df, predictors=None):
+    """
+    Pooled OLS (with intercept) of maze B firing on the predictions (default: every column but firing), over all neurons
+    and place-directions.
+    """
+    predictors = [c for c in transfer_df.columns if c != "firing"] if predictors is None else list(predictors)
+    X = np.column_stack([np.ones(len(transfer_df)), transfer_df[predictors].values])
     betas = np.linalg.lstsq(X, transfer_df.firing.values, rcond=None)[0][1:]
-    return pd.Series(betas, index=list(predictors))
+    return pd.Series(betas, index=predictors)
 
 
 # %% Statistics
@@ -185,3 +332,113 @@ def get_bootstrap_stats(bootstrap_df, interval=95):
             "p": (difference <= 0).mean(),
         }
     )
+
+
+# %% Plotting
+
+
+def plot_example_neuron(matched_maps_df, track, maze_A="maze_1", maze_B="maze_2", cmap="Reds", axes=None, **kwargs):
+    """
+    One matched neuron (track name from matched_maps_df): observed maze A map, its structural fit, observed maze B map
+    and the same structural tuning on maze B's layout (new role prediction). kwargs go to get_structural_maps_df.
+    """
+    if axes is None:
+        f, axes = plt.subplots(1, 4, figsize=(24, 6))
+    observed = matched_maps_df.xs(track, level="track").iloc[0]
+    structural = get_structural_maps_df(matched_maps_df, maze_A, maze_B, **kwargs).xs(track, level="track").iloc[0]
+    panels = [
+        (maze_A, observed, "observed"),
+        (maze_A, structural, "structural fit"),
+        (maze_B, observed, "observed"),
+        (maze_B, structural, "new role prediction"),
+    ]
+    for ax, (maze, values, label) in zip(axes, panels):
+        mp.plot_directed_heatmap(
+            mr.get_simple_maze(maze),
+            values[maze].copy(),
+            ax,
+            colormap=cmap,
+            allow_negative=True,
+            colorbar=False,
+            silhouette_node_size=500,
+            silhouette_edge_size=10,
+            star_base_length=0.045,
+            max_point_length=0.03,
+        )
+        ax.set_title(f"{maze.replace('_', ' ')} {label}")
+    return axes
+
+
+def _set_predictor_labels(ax, predictors):
+    """Readable x tick labels for regression predictors (e.g. new_role.dead_end.towards -> dead end towards)."""
+    labels = [p.replace("new_role.", "").replace(".", " ").replace("_", " ") for p in predictors]
+    rotation = 45 if len(predictors) > 3 else 0
+    ax.set_xticks(range(len(predictors)))
+    ax.set_xticklabels(labels, rotation=rotation, ha="right" if rotation else "center")
+    ax.set_xlim(-0.5, len(predictors) - 0.5)
+
+
+def plot_bootstrap_betas(bootstrap_df, colors=("darkred", "grey"), ax=None):
+    """Bootstrap distributions of each regression weight, real vs shuffled, with medians and 95% intervals."""
+    if ax is None:
+        f, ax = plt.subplots(1, 1, figsize=(2, 2))
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.axhline(0, color="k", linestyle="--", alpha=0.5)
+    predictors = bootstrap_df["real"].columns
+    for i, predictor in enumerate(predictors):
+        for offset, condition, color in [(-0.2, "real", colors[0]), (0.2, "shuffled", colors[1])]:
+            values = bootstrap_df[(condition, predictor)].values
+            violin = ax.violinplot(values, positions=[i + offset], widths=0.35, showextrema=False)
+            for body in violin["bodies"]:
+                body.set_facecolor(color)
+                body.set_edgecolor("none")
+                body.set_alpha(0.5)
+            low, median, high = np.percentile(values, [2.5, 50, 97.5])
+            ax.plot([i + offset, i + offset], [low, high], color=color, linewidth=1.5)
+            ax.scatter(i + offset, median, color=color, s=10, zorder=3)
+    _set_predictor_labels(ax, predictors)
+    ax.set_ylabel("regression weight")
+    handles = [Patch(color=c, alpha=0.5, label=l) for c, l in zip(colors, ["real", "shuffled"])]
+    ax.legend(handles=handles, frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
+    return ax
+
+
+def plot_direction_betas(matched_maps_df, colors=("royalblue", "darkviolet"), ax=None, **transfer_kwargs):
+    """Full-data regression weights for each direction (maze_1 -> maze_2 and maze_2 -> maze_1)."""
+    if ax is None:
+        f, ax = plt.subplots(1, 1, figsize=(2, 2))
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.axhline(0, color="k", linestyle="--", alpha=0.5)
+    for j, ((maze_A, maze_B), color) in enumerate(zip([("maze_1", "maze_2"), ("maze_2", "maze_1")], colors)):
+        betas = fit_transfer_regression(get_transfer_df(matched_maps_df, maze_A, maze_B, **transfer_kwargs))
+        label = f"{maze_A} → {maze_B}".replace("_", " ")
+        ax.scatter(np.arange(len(betas)) + (j - 0.5) * 0.3, betas.values, color=color, s=20, label=label)
+    _set_predictor_labels(ax, betas.index)
+    ax.set_ylabel("regression weight")
+    ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
+    return ax
+
+
+def plot_structural_remapping_figure(matched_maps_df, bootstrap_df, split_bootstrap_df, example_tracks):
+    """
+    Example neurons (one row of maps each) above the bootstrap regression weights of the main model (allocentric + new
+    role) and of the model with the new role prediction split into its structural features.
+    """
+    n_rows = len(example_tracks) + 1
+    f = plt.figure(figsize=(24, 6 * n_rows))
+    gs = GridSpec(n_rows, 4, figure=f)
+    for row, track in enumerate(example_tracks):
+        plot_example_neuron(matched_maps_df, track, axes=[f.add_subplot(gs[row, col]) for col in range(4)])
+    plot_bootstrap_betas(bootstrap_df, ax=f.add_subplot(gs[-1, 0]))
+    plot_bootstrap_betas(split_bootstrap_df, ax=f.add_subplot(gs[-1, 1:]))
+    return f
+
+
+# %% Temporary checks (development only)
+
+
+def get_neuron_betas_df(matched_maps_df, maze_A="maze_1", maze_B="maze_2", **transfer_kwargs):
+    """Per-neuron transfer regression weights, to help pick example neurons. Returns df [neurons x predictors]."""
+    transfer_df = get_transfer_df(matched_maps_df, maze_A, maze_B, **transfer_kwargs)
+    neuron_betas_df = transfer_df.groupby(level=["subject_ID", "track"]).apply(fit_transfer_regression)
+    return neuron_betas_df.sort_values("new_role", ascending=False)
