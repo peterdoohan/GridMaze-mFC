@@ -128,7 +128,7 @@ def get_heading_position_df(simple_maze):
 # %% Plotting
 
 
-def plot_structural_features(simple_maze, length_scale=1.5, cmap="Reds", axes=None):
+def plot_structural_features(simple_maze, length_scale=1.5, cmap="Oranges", axes=None):
     """Plot each structural feature as a directed heatmap over the maze."""
     features_df = get_structural_features_df(simple_maze, length_scale)
     n_features = features_df.shape[1]

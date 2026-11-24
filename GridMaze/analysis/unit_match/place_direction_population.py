@@ -19,11 +19,12 @@ Cell-level remapping (cross-maze map correlations) is in place_direction.py.
 import numpy as np
 import pandas as pd
 import networkx as nx
+import seaborn as sns
 from matplotlib import pyplot as plt
 from matplotlib.gridspec import GridSpec
-from matplotlib.patches import Patch
 from scipy.stats import zscore
 from sklearn.linear_model import Ridge
+from statsmodels.stats.multitest import multipletests
 
 from GridMaze.maze import representations as mr
 from GridMaze.maze import plotting as mp
@@ -200,7 +201,7 @@ def get_transfer_df(
     maze_B="maze_2",
     heading_position_covariates=False,
     speed_maps_df=None,
-    split_features=False,
+    split=None,
     **kwargs,
 ):
     """
@@ -208,9 +209,11 @@ def get_transfer_df(
     mazes (see module docstring). Allocentric is the z-scored maze A map, new role the maze B columns of
     get_structural_maps_df (kwargs: length_scale, alpha). Covariates (heading and position, and/or the animal's speed
     map) are also in the structural fit, and are regressed out of maze B firing and predictions per neuron. Firing and
-    predictions are then z-scored per neuron over the shared place-directions. With split_features, the new role
-    prediction is replaced by each feature's part of it (new_role.<landmark>.<flow>), centred and scaled by the sd of
-    their sum, so the parts add up to the z-scored new role prediction (equal weights on all parts = the unsplit model).
+    predictions are then z-scored per neuron over the shared place-directions. With split, the new role prediction is
+    replaced by its parts: "features" gives one part per structural feature (new_role.<landmark>.<flow>), "pairs" joins
+    the towards/away and cw/ccw features of each landmark (new_role.<landmark>.towards/away or .cw/ccw). Parts are
+    centred and scaled by the sd of their sum, so they add up to the z-scored new role prediction (equal weights on all
+    parts = the unsplit model).
     Returns df [neurons x shared place-directions (long)] with columns firing, allocentric and new_role (or its parts),
     index (subject_ID, track, maze_position, direction).
     """
@@ -220,7 +223,7 @@ def get_transfer_df(
         maze_B,
         heading_position_covariates=heading_position_covariates,
         speed_maps_df=speed_maps_df,
-        by_feature=split_features,
+        by_feature=split is not None,
         **kwargs,
     )
     Z = {
@@ -232,12 +235,18 @@ def get_transfer_df(
         "firing": Z[maze_B][shared].to_numpy(copy=True),
         "allocentric": Z[maze_A][shared].to_numpy(copy=True),
     }
-    if split_features:
+    if split is not None:
+        if split not in ("features", "pairs"):
+            raise ValueError(f"split must be None, 'features' or 'pairs'; got {split!r}")
         feature_order = structural_maps_df.columns.droplevel([2, 3, 4]).unique()
         structural_maps_df = structural_maps_df.sort_index(axis=1)  # sorted columns for fast lookups
         for landmark, flow in feature_order:
-            part = structural_maps_df[(landmark, flow, maze_B)][shared]
-            columns[f"new_role.{landmark}.{flow}"] = part.to_numpy(copy=True)
+            if split == "features":
+                name = f"new_role.{landmark}.{flow}"
+            else:  # pairs: towards/away and cw/ccw of the same landmark together
+                name = f"new_role.{landmark}." + ("towards/away" if flow in ("towards", "away") else "cw/ccw")
+            part = structural_maps_df[(landmark, flow, maze_B)][shared].to_numpy(copy=True)
+            columns[name] = columns[name] + part if name in columns else part
     else:
         columns["new_role"] = structural_maps_df[maze_B][shared].to_numpy(copy=True)
     # regress covariates out of each neuron's firing and predictions (per animal, as speed maps differ)
@@ -314,13 +323,14 @@ def get_bootstrap_df(matched_maps_df, n_bootstraps=10_000, seed=0, **transfer_kw
 def get_bootstrap_stats(bootstrap_df, interval=95):
     """
     Per predictor: median and interval of real betas, median shuffled beta, and the paired difference real - shuffled
-    with its median, interval and one-sided p (fraction of bootstraps with difference <= 0).
+    with its median, interval and one-sided p (fraction of bootstraps with difference <= 0). p_bh is p with
+    Benjamini-Hochberg correction across the new role predictors (structural features), NaN for allocentric.
     Returns df [predictors x stats].
     """
     real, shuffled = bootstrap_df["real"], bootstrap_df["shuffled"]
     difference = real - shuffled
     low, high = (100 - interval) / 200, 1 - (100 - interval) / 200
-    return pd.DataFrame(
+    stats_df = pd.DataFrame(
         {
             "real_median": real.median(),
             "real_low": real.quantile(low),
@@ -332,6 +342,10 @@ def get_bootstrap_stats(bootstrap_df, interval=95):
             "p": (difference <= 0).mean(),
         }
     )
+    structural = [predictor for predictor in stats_df.index if predictor.startswith("new_role")]
+    stats_df["p_bh"] = np.nan
+    stats_df.loc[structural, "p_bh"] = multipletests(stats_df.loc[structural, "p"], method="fdr_bh")[1]
+    return stats_df
 
 
 # %% Plotting
@@ -370,36 +384,57 @@ def plot_example_neuron(matched_maps_df, track, maze_A="maze_1", maze_B="maze_2"
 
 
 def _set_predictor_labels(ax, predictors):
-    """Readable x tick labels for regression predictors (e.g. new_role.dead_end.towards -> dead end towards)."""
-    labels = [p.replace("new_role.", "").replace(".", " ").replace("_", " ") for p in predictors]
-    rotation = 45 if len(predictors) > 3 else 0
+    """
+    Readable x tick labels for regression predictors: new_role -> structural feature, its parts by feature name (e.g.
+    new_role.dead_end.towards -> dead end towards).
+    """
+    labels = [
+        "structural feature" if p == "new_role" else p.replace("new_role.", "").replace(".", " ").replace("_", " ")
+        for p in predictors
+    ]
     ax.set_xticks(range(len(predictors)))
-    ax.set_xticklabels(labels, rotation=rotation, ha="right" if rotation else "center")
+    ax.set_xticklabels(labels, rotation=45, ha="right")
     ax.set_xlim(-0.5, len(predictors) - 0.5)
 
 
-def plot_bootstrap_betas(bootstrap_df, colors=("darkred", "grey"), ax=None):
-    """Bootstrap distributions of each regression weight, real vs shuffled, with medians and 95% intervals."""
+def plot_bootstrap_betas(bootstrap_df, colors=("darkorange", "grey"), dodge=0.3, star_height=1.0, ax=None):
+    """
+    Bootstrap regression weights, real vs shuffled, in the style of structure_rsa.plot_structure_RSA_summary: means
+    with 95% bootstrap intervals, and stars for the paired test of real against shuffled (p_bh for structural
+    predictors, p for allocentric; * < 0.05, ** < 0.01, *** < 0.001), all at star_height (fraction of the axes height,
+    so stars line up across panels).
+    """
     if ax is None:
         f, ax = plt.subplots(1, 1, figsize=(2, 2))
     ax.spines[["top", "right"]].set_visible(False)
     ax.axhline(0, color="k", linestyle="--", alpha=0.5)
-    predictors = bootstrap_df["real"].columns
+    predictors = list(bootstrap_df["real"].columns)
+    sns.pointplot(
+        data=bootstrap_df.melt(value_name="beta"),
+        x="predictor",
+        y="beta",
+        hue="condition",
+        order=predictors,
+        hue_order=["real", "shuffled"],
+        palette=list(colors),
+        estimator="mean",
+        errorbar=("pi", 95),
+        dodge=dodge,
+        markers="o",
+        linestyle="none",
+        err_kws={"linewidth": 2},
+        markeredgewidth=0,
+        ax=ax,
+    )
+    stats_df = get_bootstrap_stats(bootstrap_df)
     for i, predictor in enumerate(predictors):
-        for offset, condition, color in [(-0.2, "real", colors[0]), (0.2, "shuffled", colors[1])]:
-            values = bootstrap_df[(condition, predictor)].values
-            violin = ax.violinplot(values, positions=[i + offset], widths=0.35, showextrema=False)
-            for body in violin["bodies"]:
-                body.set_facecolor(color)
-                body.set_edgecolor("none")
-                body.set_alpha(0.5)
-            low, median, high = np.percentile(values, [2.5, 50, 97.5])
-            ax.plot([i + offset, i + offset], [low, high], color=color, linewidth=1.5)
-            ax.scatter(i + offset, median, color=color, s=10, zorder=3)
+        p = stats_df.loc[predictor, "p_bh"] if predictor.startswith("new_role") else stats_df.loc[predictor, "p"]
+        stars = "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else ""
+        ax.text(i - dodge / 2, star_height, stars, transform=ax.get_xaxis_transform(), ha="center", va="bottom")
     _set_predictor_labels(ax, predictors)
+    ax.set_xlabel("")
     ax.set_ylabel("regression weight")
-    handles = [Patch(color=c, alpha=0.5, label=l) for c, l in zip(colors, ["real", "shuffled"])]
-    ax.legend(handles=handles, frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
+    ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1, 1))
     return ax
 
 
@@ -422,7 +457,8 @@ def plot_direction_betas(matched_maps_df, colors=("royalblue", "darkviolet"), ax
 def plot_structural_remapping_figure(matched_maps_df, bootstrap_df, split_bootstrap_df, example_tracks):
     """
     Example neurons (one row of maps each) above the bootstrap regression weights of the main model (allocentric + new
-    role) and of the model with the new role prediction split into its structural features.
+    role) and of a model with the new role prediction split into structural feature parts (get_bootstrap_df with
+    split).
     """
     n_rows = len(example_tracks) + 1
     f = plt.figure(figsize=(24, 6 * n_rows))
