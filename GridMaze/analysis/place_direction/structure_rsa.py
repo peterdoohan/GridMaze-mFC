@@ -130,7 +130,7 @@ def get_RSA_null_df(maze_name="maze_1", n_permutations=1_000, verbose=True, save
             if i % 10 == 0:
                 print(f"Permutation {i}/{n_permutations}")
         heatmap_df = get_population_place_tuning_df(sessions=sessions, permute=True)
-        res_df = run_RSA(maze_name=maze_name, heatmap_df=heatmap_df, plot=False, print_stats=False)
+        res_df = run_RSA(maze_name=maze_name, heatmap_df=heatmap_df, plot=False, print_stats=False, print_VIF=False)
         res_df["permutation"] = i
         dfs.append(res_df)
     perm_df = pd.concat(dfs, axis=0).reset_index(drop=True)
@@ -171,53 +171,63 @@ def run_RSA(
     orthogonalise_pairs=[("euclidean_distance", "geodesic_distance")],
     plot=True,
     print_stats=True,
+    print_VIF=True,
     verbose=False,
     save=False,
 ):
     """ """
+    # build design matrix X (rows = place pairs, columns = vectorised model RDMs), the same for all subjects
+    simple_maze = mr.get_simple_maze(maze_name)
+    places = sorted(mr.get_maze_locations(simple_maze))
+    model_RDM_dfs = [mm.get_maze_RDM_df(simple_maze, metric=metric) for metric in rsa_metrics]
+    X_cols = []
+    for Mdf in model_RDM_dfs:
+        Mmat = _ensure_df_order(Mdf, places)
+        X_cols.append(_vec_upper(Mmat))
+    X = np.column_stack(X_cols)
+    # variance inflation factor of each predictor: VIF = 1 / (1 - R2), with R2 from regressing it on all other
+    # predictors (= diagonal of the inverse predictor correlation matrix)
+    if print_VIF:
+        VIF_not_orthogonalised = np.diag(np.linalg.inv(np.corrcoef(X.T)))
+
+    # optionally orthogonalise predictors
+    if orthogonalise_pairs is not None:
+        for _pair in orthogonalise_pairs:
+            target_name, ref_name = _pair
+            if target_name not in rsa_metrics or ref_name not in rsa_metrics:
+                raise ValueError("Orthogonalisation pair names must be in rsa_metrics list.")
+            target_idx = rsa_metrics.index(target_name)
+            ref_idx = rsa_metrics.index(ref_name)
+            # compute residualised column (mean-centered)
+            X_resid = orthogonalise_column_against(X, target_idx, ref_idx)
+            # replace column in X with residual; keep other columns as-is
+            X[:, target_idx] = X_resid
+    if print_VIF:
+        VIF = np.diag(np.linalg.inv(np.corrcoef(X.T)))
+        VIF_df = pd.DataFrame({"VIF": VIF, "VIF_not_orthogonalised": VIF_not_orthogonalised}, index=rsa_metrics)
+        print(f"{maze_name} RSA predictor VIFs:\n{VIF_df.round(2).to_string()}")
+
+    # standardise predictors
+    pred_scaler = StandardScaler(with_mean=True, with_std=True)
+    Xz = pred_scaler.fit_transform(X)
+
     save_path = RESULTS_DIR / f"{maze_name}_rsa_betas.parquet"
     if save_path.exists() and not save:
         if verbose:
             print(f"Loading existing RSA results from {save_path}")
         return pd.read_parquet(save_path)
     res = []
-    simple_maze = mr.get_simple_maze(maze_name)
-    model_RDM_dfs = [mm.get_maze_RDM_df(simple_maze, metric=metric) for metric in rsa_metrics]
     if heatmap_df is None:
         if verbose:
             print("Loading population place tuning heatmaps ...")
         heatmap_df = get_population_place_tuning_df(maze_name=maze_name)
     for subject_ID in SUBJECT_IDS:
-        # get RSA inputs
+        # vectorise neural RDM (1D array length n_pairs, same place-pair order as X)
         neural_RDM_df = get_neural_RDM_df(heatmap_df.loc[subject_ID])
-        places = list(neural_RDM_df.index)
         D_neural = neural_RDM_df.loc[places, places].values.astype(float)
-        y = _vec_upper(D_neural)  # # vectorise neural response (1D array length n_pairs)
+        y = _vec_upper(D_neural)
 
-        # build design matrix X (columns = vectorised model RDMs)
-        X_cols = []
-        for Mdf in model_RDM_dfs:
-            Mmat = _ensure_df_order(Mdf, places)
-            X_cols.append(_vec_upper(Mmat))
-        X = np.column_stack(X_cols)
-
-        # optionally orthogonalise predictors
-        if orthogonalise_pairs is not None:
-            for _pair in orthogonalise_pairs:
-                target_name, ref_name = _pair
-                if target_name not in rsa_metrics or ref_name not in rsa_metrics:
-                    raise ValueError("Orthogonalisation pair names must be in rsa_metrics list.")
-                target_idx = rsa_metrics.index(target_name)
-                ref_idx = rsa_metrics.index(ref_name)
-                # compute residualised column (mean-centered)
-                X_resid = orthogonalise_column_against(X, target_idx, ref_idx)
-                # replace column in X with residual; keep other columns as-is
-                X[:, target_idx] = X_resid
-
-        # standardise predictors and response
-        pred_scaler = StandardScaler(with_mean=True, with_std=True)
-        Xz = pred_scaler.fit_transform(X)
-
+        # standardise response
         y_mu = y.mean()
         y_sd = y.std(ddof=0)
         y_z = (y - y_mu) / y_sd
