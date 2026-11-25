@@ -100,7 +100,10 @@ def plot_subject_cell_counts(results_df, ax=None):
 
 
 def get_single_unit_stability(plot=False):
-    """ """
+    """
+    Count the single units and multi-units recorded in every maze session (noise units are excluded).
+    Returns df [sessions x (subject_ID, experimental_day, n_single_units, n_multi_units)]
+    """
     unit_stability = []
     for subject_ID in SUBJECT_IDS:
         sessions = gs.get_maze_sessions(
@@ -117,12 +120,31 @@ def get_single_unit_stability(plot=False):
                     "subject_ID": subject_ID,
                     "experimental_day": session.experimental_day,
                     "n_single_units": cluster_metrics[cluster_metrics.single_unit].shape[0],
+                    "n_multi_units": cluster_metrics[cluster_metrics.multi_unit].shape[0],
                 }
             )
     unit_stability_df = pd.DataFrame(unit_stability)
     if plot:
         plot_single_unit_stability(unit_stability_df)
     return unit_stability_df
+
+
+def print_units_per_session(unit_stability_df, min_single_units=10):
+    """Print the number of single units and multi-units recorded per session: average over each subject's sessions
+    first, then the mean ± SD of these subject averages across subjects. Sessions with fewer than min_single_units
+    single units (units lost after probe failures late in the experiment) are excluded; set to None to keep all
+    sessions. Takes the output of get_single_unit_stability."""
+    # exclude sessions where units were lost
+    if min_single_units:
+        keep = unit_stability_df.n_single_units >= min_single_units
+        print(f"Excluded {(~keep).sum()} of {len(keep)} sessions with < {min_single_units} single units")
+        unit_stability_df = unit_stability_df[keep]
+    # average units per session for each subject
+    subject_means_df = unit_stability_df.groupby("subject_ID")[["n_single_units", "n_multi_units"]].mean()
+    print(f"Units recorded per session, mean ± SD across subjects (n = {len(subject_means_df)} subjects):")
+    for label, column in [("single units", "n_single_units"), ("multi-units", "n_multi_units")]:
+        subject_means = subject_means_df[column]
+        print(f"  {label:<13} {subject_means.mean():.1f} ± {subject_means.std():.1f}")
 
 
 def plot_single_unit_stability(df, log_scale=True, ax=None):
