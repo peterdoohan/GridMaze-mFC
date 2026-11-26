@@ -6,6 +6,9 @@ them as AP x DV maps (pooled across subjects), and tests for a planar gradient w
 regression + an across-subject Hotelling's T^2. Two readouts (both keyed by cluster_unique_ID, reusing
 neGLM.variance_explained_null): continuous unique variance (CPD) and boolean significant tuning.
 
+Also compares both readouts between PL and ACC (ACAd + ACAv): per-subject area means, paired across subjects.
+Anatomical sampling is uneven (few ACC cells in some subjects, MOs in one), so these results are descriptive.
+
 Anatomy convention (from anatomy.tracts view geometry): voxel.x -> AP, voxel.y -> DV (larger = more
 ventral), voxel.z -> ML (larger = more lateral); coords are in um. ML barely varies within a subject
 (fixed probe wall position), so maps and stats use the AP x DV plane and ML only to pick the atlas slab.
@@ -214,49 +217,48 @@ def plot_2d_map(cell_df=None, metric="selectivity_diff", bin_um=100, min_cells=1
     return ax
 
 
-def plot_2d_summary(cpd_cell_df=None, tuned_cell_df=None, bin_um=100, min_cells=10, min_subjects=2,
-                    smooth=0.5, show_regions=True, fig=None):
-    """AP x DV panel grid: distance & place CPD (shared scale), selectivity_diff, fraction tuned, coverage.
+def plot_2d_summary(tuned_cell_df=None, bin_um=100, min_cells=10, min_subjects=2, smooth=0.5, show_regions=True,
+                    fig=None):
+    """AP x DV 2x2 panel grid of fraction tuned: distance-to-goal | place-direction (shared scale), their difference
+    (distance - place) and cell-count coverage.
 
-    Top row = unique variance (distance | place | distance-minus-place). Bottom row = fraction tuned
-    (distance | place) + cell-count coverage. Raise min_subjects to blank single-subject bins; smooth
-    is the Gaussian sigma (in bins) applied to the metric panels (coverage stays raw).
+    Raise min_subjects to blank single-subject bins; smooth is the Gaussian sigma (in bins) applied to the metric
+    panels (coverage stays raw).
     """
-    if cpd_cell_df is None or tuned_cell_df is None:
-        anatomy_df = get_anatomy_df()
-        cpd_cell_df = get_cpd_cell_df(anatomy_df=anatomy_df) if cpd_cell_df is None else cpd_cell_df
-        tuned_cell_df = get_tuned_cell_df(anatomy_df=anatomy_df) if tuned_cell_df is None else tuned_cell_df
+    if tuned_cell_df is None:
+        tuned_cell_df = get_tuned_cell_df()
+    f_dist, f_place = FEATURES
+    # per-cell difference, so its bin mean is fraction distance-tuned - fraction place-tuned
+    tuned_diff = tuned_cell_df[f_dist].astype(int) - tuned_cell_df[f_place].astype(int)
+    tuned_cell_df = tuned_cell_df.assign(tuned_diff=tuned_diff)
     if fig is None:
-        fig = plt.figure(figsize=(12, 7))
-    axes = fig.subplots(2, 3)
+        fig = plt.figure(figsize=(8, 7))
+    axes = fig.subplots(2, 2)
     kw = dict(bin_um=bin_um, min_cells=min_cells, min_subjects=min_subjects)
 
-    def grid(df, metric):  # bin + optionally smooth (coverage panel below stays raw)
-        g = get_2d_grid(df, metric, **kw)
+    def grid(metric):  # bin + optionally smooth (coverage panel below stays raw)
+        g = get_2d_grid(tuned_cell_df, metric, **kw)
         if smooth:
             g["mean"] = _smooth_grid(g["mean"], smooth)
         return g
 
-    f_dist, f_place = FEATURES
-    cmap_dist, cmap_place = FEATURE_CMAPS[f_dist], FEATURE_CMAPS[f_place]
-    g_dist, g_place = grid(cpd_cell_df, f_dist), grid(cpd_cell_df, f_place)
-    cpd_vmax = np.nanmax([np.nanmax(g_dist["mean"]), np.nanmax(g_place["mean"])])  # shared CPD scale
-    _draw_map(axes[0, 0], g_dist, "unique var (%)", cmap_dist, vmin=0, vmax=cpd_vmax, title="distance-to-goal CPD")
-    _draw_map(axes[0, 1], g_place, "unique var (%)", cmap_place, vmin=0, vmax=cpd_vmax, title="place-direction CPD")
-    g_sel = grid(cpd_cell_df, "selectivity_diff")
-    sel_span = np.nanmax(np.abs(g_sel["mean"]))
-    _draw_map(axes[0, 2], g_sel, "dist - place (%)", "RdBu", vmin=-sel_span, vmax=sel_span,
-              title="selectivity (dist - place)")
-
-    _draw_map(axes[1, 0], grid(tuned_cell_df, f_dist), "fraction tuned", cmap_dist, title="distance-to-goal tuned")
-    _draw_map(axes[1, 1], grid(tuned_cell_df, f_place), "fraction tuned", cmap_place, title="place-direction tuned")
+    g_dist, g_place = grid(f_dist), grid(f_place)
+    vmax = np.nanmax([np.nanmax(g_dist["mean"]), np.nanmax(g_place["mean"])])  # shared fraction-tuned scale
+    _draw_map(axes[0, 0], g_dist, "fraction tuned", FEATURE_CMAPS[f_dist], vmin=0, vmax=vmax,
+              title="distance-to-goal tuned")
+    _draw_map(axes[0, 1], g_place, "fraction tuned", FEATURE_CMAPS[f_place], vmin=0, vmax=vmax,
+              title="place-direction tuned")
+    g_diff = grid("tuned_diff")
+    span = np.nanmax(np.abs(g_diff["mean"]))
+    _draw_map(axes[1, 0], g_diff, "dist - place (fraction)", "RdBu", vmin=-span, vmax=span,
+              title="difference (dist - place)")
     coverage = get_2d_grid(tuned_cell_df, f_dist, bin_um=bin_um, min_cells=0, min_subjects=0)
     coverage["mean"] = np.where(coverage["count"] > 0, coverage["count"], np.nan)
-    _draw_map(axes[1, 2], coverage, "cells / bin", "Greys", title="cell counts")
+    _draw_map(axes[1, 1], coverage, "cells / bin", "Greys", title="cell counts")
     if show_regions:
-        ml = float(np.median(cpd_cell_df["ML"]))
+        ml = float(np.median(tuned_cell_df["ML"]))
         for i, ax in enumerate(axes.flat):
-            overlay_regions(ax, ml_um=ml, label=(i == 5))  # label only on the cell-counts panel
+            overlay_regions(ax, ml_um=ml, label=(i == 3))  # label only on the cell-counts panel
     fig.tight_layout()
     return fig
 
@@ -403,3 +405,61 @@ def _hotelling_onesample(X):
     t2 = n * mean @ np.linalg.pinv(S) @ mean
     f_stat = (n - p) / (p * (n - 1)) * t2
     return float(f_stat), float(stats.f.sf(f_stat, p, n - p))
+
+
+# %% Region comparison (random effects: subject = unit of replication)
+
+
+def get_region_df(cell_df, areas={"PL": "PL", "ACAd": "ACC", "ACAv": "ACC"}, min_cells=20):
+    """Per-subject mean of each readout in each area, from either cell table (CPD %, or boolean tuning -> fraction
+    tuned). `areas` maps layer-stripped regions onto the compared areas; regions left out (e.g. MOs, recorded in one
+    subject) are dropped. Means over fewer than min_cells cells are set to NaN.
+    Returns df [subjects x ((features..., n_cells), area)]
+    """
+    df = cell_df.assign(area=cell_df["region"].map(areas)).dropna(subset=["area"])
+    grouped = df.groupby(["subject_ID", "area"])
+    region_df = grouped[list(FEATURES)].mean().astype(float)
+    region_df["n_cells"] = grouped.size()
+    region_df.loc[region_df["n_cells"] < min_cells, list(FEATURES)] = np.nan  # too few cells for a stable mean
+    return region_df.unstack("area")
+
+
+def plot_region_comparison(cell_df=None, areas={"PL": "PL", "ACAd": "ACC", "ACAv": "ACC"}, min_cells=20,
+                           ylabel="unique var (%)", colors=("royalblue", "crimson"), subject_line_color="grey",
+                           subject_line_alpha=0.4, print_stats=True, axes=None):
+    """One panel per feature: each subject's area means (grey lines) with mean ± SEM across subjects.
+
+    Only subjects with >= min_cells cells in every area are plotted and tested. Defaults to the CPD cell table; pass
+    the tuned cell table (and ylabel) for fraction tuned. Prints a paired t-test across subjects for each feature
+    (first area minus second area). Returns axes.
+    """
+    if cell_df is None:
+        cell_df = get_cpd_cell_df()
+    region_df = get_region_df(cell_df, areas=areas, min_cells=min_cells)
+    area_order = list(dict.fromkeys(areas.values()))  # e.g. ["PL", "ACC"]
+    a, b = area_order[:2]
+    x = np.arange(len(area_order))
+    if axes is None:
+        _, axes = plt.subplots(1, len(FEATURES), figsize=(2.8, 2.5), sharey=True)
+    stats_rows = []
+    for ax, feature, color in zip(axes, FEATURES, colors):
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.axhline(0, color="k", linestyle="--", alpha=0.5)
+        subject_means = region_df[feature][area_order].dropna()  # subjects x areas
+        for _, means in subject_means.iterrows():
+            ax.plot(x, means.to_numpy(), color=subject_line_color, alpha=subject_line_alpha, lw=1.5)
+        ax.errorbar(x, subject_means.mean(), yerr=subject_means.sem(), fmt="o", color=color, ms=7, lw=2.5)
+        ax.set_xticks(x, area_order)
+        ax.set_xlim(-0.4, len(area_order) - 0.6)
+        ax.set_title(feature.replace("_", "-"), fontsize=9)
+        # paired t-test across subjects
+        diff = subject_means[a] - subject_means[b]
+        t_stat, p_val = stats.ttest_rel(subject_means[a], subject_means[b])
+        stats_rows.append({"feature": feature, "n_subj": len(diff), a: subject_means[a].mean(),
+                           b: subject_means[b].mean(), f"{a}-{b}": diff.mean(), "sd": diff.std(), "t": t_stat,
+                           "p": p_val})
+    axes[0].set_ylabel(ylabel)
+    if print_stats:
+        print(f"[{a} vs {b} | per-subject area means (min {min_cells} cells), paired t-test across subjects]")
+        print(pd.DataFrame(stats_rows).round(4).to_string(index=False))
+    return axes
