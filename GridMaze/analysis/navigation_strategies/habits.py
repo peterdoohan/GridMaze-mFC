@@ -75,8 +75,10 @@ def get_habit_values_df(
     data_df = data_df[data_df.maze_name == session.maze_name]
     # exclude current session
     data_df = data_df[data_df.session_name != session.name]
-    # exclude decisions where history is not defined
-    data_df = data_df.dropna()
+    # exclude decisions where the history used here is not defined (only check history_1..n_history: the cached
+    # subject decisions df holds more history columns, and dropping on all of them loses the first steps of
+    # every trial)
+    data_df = data_df.dropna(subset=[f"history_{i}" for i in range(1, n_history + 1)])
     # tally state-action counds including missing ones
     simple_maze = session.simple_maze()
     habit_values_df = _get_habit_values(data_df, simple_maze, n_history)

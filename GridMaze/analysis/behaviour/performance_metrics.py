@@ -78,13 +78,20 @@ def plot_performance_metrics(basic_behaviour_df, cmap="plasma", colors=None):
 # %% subplots
 
 
-def _plot_n_excess_steps(basic_behaviour_df, ax=None, legend=False, cmap="plasma", colors=None, print_stats=True):
-    """ """
+def _plot_n_excess_steps(
+    basic_behaviour_df, ax=None, legend=False, cmap="plasma", colors=None, statistic="median", print_stats=True
+):
+    """
+    Plots excess steps per trial over days on each maze. Trials are summarised per session by `statistic`
+    ("median" or "mean"), then mean ± SE across subjects is shown. Excess steps are always even (grid maze) and
+    about half of late trials have none, so the median sits near 0 while the mean is ~5 steps.
+    """
+    assert statistic in ["median", "mean"], "statistic must be 'median' or 'mean'"
     if ax is None:
         f, ax = plt.subplots(1, 1, figsize=(1, 2), clear=True)
     ax.spines[["top", "right"]].set_visible(False)
     grouped_df = basic_behaviour_df.groupby(["maze_name", "subject_ID", "day_on_maze"])
-    n_excess_steps_df = grouped_df["n_excess_steps"].median().reset_index()
+    n_excess_steps_df = grouped_df["n_excess_steps"].agg(statistic).reset_index()
     palette = cmap if colors is None else colors
     sns.lineplot(
         x="day_on_maze",
@@ -98,7 +105,7 @@ def _plot_n_excess_steps(basic_behaviour_df, ax=None, legend=False, cmap="plasma
         legend=legend,
     )
     ax.set_xlabel("Day on Maze")
-    ax.set_ylabel("n Excess Steps")
+    ax.set_ylabel(f"{statistic.capitalize()} Excess Steps")
     if print_stats:
         df = n_excess_steps_df.dropna()
         df["maze_order"] = df["maze_name"].map({"maze_1": 1, "maze_2": 2, "rooms_maze": 3})

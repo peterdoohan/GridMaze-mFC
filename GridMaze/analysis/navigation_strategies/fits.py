@@ -32,6 +32,7 @@ def get_strategy_weights_over_days(
     n_iter=1_000,
     random_seed=0,
     zscore=True,
+    decision_points_only=False,
     n_jobs=-1,
     save=False,
     verbose=False,
@@ -46,16 +47,22 @@ def get_strategy_weights_over_days(
     and strategy weights are fit on the pooled data. The std of weights across
     iterations approximates the SEM across subjects.
 
+    If decision_points_only, only decisions at nodes with > 2 available actions are fit (nodes where the only
+    choice is to continue or turn back are dropped); results are cached under a separate file name.
+
     Set n_jobs to an integer or -1 to parallelise across iterations with joblib.
     Returns a long-form DataFrame with one row per (bootstrap_iter, maze, day).
     """
-    save_path = RESULTS_DIR / f"strategy_weights_over_days_niter{n_iter}.parquet"
+    decision_points_str = "_decision_points" if decision_points_only else ""
+    save_path = RESULTS_DIR / f"strategy_weights_over_days_niter{n_iter}{decision_points_str}.parquet"
     if save_path.exists() and not save:
         if verbose:
             print(f"Loading from {save_path}")
         return pd.read_parquet(save_path)
 
     df = navigation_strategies_df.copy()
+    if decision_points_only:
+        df = df[df.node_degree.gt(2)]
 
     # index of all (maze, day) pairs present in the data
     maze_day_pairs = (
@@ -163,12 +170,20 @@ def get_strategy_weights(
     strategies=["vector", "structure", "habit", "backtracking_penalty"],
     late_sessions=True,
     zscore=True,
+    decision_points_only=False,
 ):
-    """ """
+    """
+    Fits strategy weights per subject and maze (late sessions by default). If decision_points_only, only
+    decisions at nodes with > 2 available actions are fit (nodes where the only choice is to continue or turn
+    back are dropped).
+    Returns df [subject x maze, strategy weights]
+    """
     # filter data
     df = navigation_strategies_df.copy()
     if late_sessions:
         df = df[df.late_session]
+    if decision_points_only:
+        df = df[df.node_degree.gt(2)]
     # fit nav strategy weights for decisions on each maze per subject
     results = []
     for maze in MAZE_NAMES:

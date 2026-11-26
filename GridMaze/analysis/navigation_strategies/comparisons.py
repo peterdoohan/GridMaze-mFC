@@ -7,6 +7,8 @@ or disagree on the top action, how often do subjects pick each strategy's top ac
 No between-group control here, so chance level is defined per row as
     chance(target) = |top_actions(target) ∩ available| / |available|
 and averaged within each subset. This adapts to tied top-actions and to node degree.
+
+Also here: how often each decision type (strategy-agreement pattern x number of available options) occurs.
 """
 
 # %% Imports
@@ -272,6 +274,131 @@ def smoke_test_optimal(navigation_strategies_df=None, last_n_days_on_maze=3, dec
     )
 
 
+# %% Decision type breakdown
+
+
+def get_decision_types_df(navigation_strategies_df, maze_names=["maze_1", "maze_2", "rooms_maze"], late_sessions=True):
+    """
+    Labels each decision by its number of available options (2, 3 or 4; dead ends dropped) and by how the top
+    actions of habit (H), structure (S) and vector (V) relate (tie-aware, see _strats_agree_mask): all agree,
+    H=S≠V, V=S≠H, H=V≠S or all differ. "All agree" = H and V both pick a shortest-path action; this includes
+    decisions with two shortest-path actions where H and V each pick a different one.
+    share = fraction of each subject's decisions at that node type (n_options) on that maze that fall in each
+    decision type; n_options_share = fraction of the subject's decisions (with ≥ 2 options) made at that node type.
+    Returns df [subject x maze x n_options x decision_type, share + n_options_share]
+    """
+    df = navigation_strategies_df.copy()
+    df = df[df.maze_name.isin(maze_names)]
+    if late_sessions:
+        df = df[df.late_session]
+    df = df[df.node_degree.gt(1)].reset_index(drop=True)
+    # which strategy pairs agree on the top action
+    hs = _strats_agree_mask(df, "habit", "structure").values
+    vs = _strats_agree_mask(df, "vector", "structure").values
+    hv = _strats_agree_mask(df, "habit", "vector").values
+    decision_types = ["all agree", "H=S≠V", "V=S≠H", "H=V≠S", "all differ"]
+    decision_type = np.select(  # conditions are exhaustive and mutually exclusive, so default is never used
+        [hs & vs, hs & ~vs, vs & ~hs, hv & ~hs & ~vs, ~hs & ~vs & ~hv],
+        decision_types,
+        default="",
+    )
+    types_df = pd.DataFrame(
+        {
+            "subject_ID": df.subject_ID.values,
+            "maze_name": df.maze_name.values,
+            "n_options": df.node_degree.map({2: "2 options", 3: "3 options", 4: "4 options"}).values,
+            "decision_type": decision_type,
+        }
+    )
+    # count decisions per cell, with empty cells as 0 so every subject contributes to every bar
+    group_cols = ["subject_ID", "maze_name", "n_options", "decision_type"]
+    full_index = pd.MultiIndex.from_product(
+        [types_df.subject_ID.unique(), maze_names, ["2 options", "3 options", "4 options"], decision_types],
+        names=group_cols,
+    )
+    counts = types_df.groupby(group_cols).size().reindex(full_index, fill_value=0)
+    n_options_counts = counts.groupby(level=["subject_ID", "maze_name", "n_options"]).transform("sum")
+    maze_counts = counts.groupby(level=["subject_ID", "maze_name"]).transform("sum")
+    decision_types_df = pd.DataFrame(
+        {"share": counts / n_options_counts, "n_options_share": n_options_counts / maze_counts}
+    )
+    return decision_types_df.reset_index()
+
+
+def plot_decision_types(
+    decision_types_df,
+    colors=["#505050", "#66B25F", "#1F4A6B", "#D9A82A", "#B0B0B0"],
+    print_stats=True,
+    axes=None,
+):
+    """
+    % of decisions of each type (see get_decision_types_df) within each node type: rows = number of available
+    options, columns = mazes. Bars = mean ± SEM across subjects (sum to 100% in each panel).
+    Each panel notes the % of all decisions (on that maze) made at that node type. colors: one per decision type (all agree,
+    H=S≠V, V=S≠H, H=V≠S, all differ); the defaults colour each conflict by the strategy that disagrees
+    (vector, habit, structure).
+    """
+    maze_names = decision_types_df.maze_name.unique()
+    n_options = sorted(decision_types_df.n_options.unique())
+    decision_types = decision_types_df.decision_type.unique()
+    palette = dict(zip(decision_types, colors))
+    if axes is None:
+        fig, axes = plt.subplots(
+            len(n_options),
+            len(maze_names),
+            figsize=(1.54 * len(maze_names), 1.12 * len(n_options)),
+            sharex=True,
+            sharey=True,
+        )
+        fig.subplots_adjust(left=0.19, hspace=0.3)
+    for i, n_opts in enumerate(n_options):
+        for j, maze in enumerate(maze_names):
+            ax = axes[i, j]
+            panel_df = decision_types_df[
+                (decision_types_df.n_options == n_opts) & (decision_types_df.maze_name == maze)
+            ].assign(percent=lambda d: 100 * d.share)
+            sns.barplot(
+                data=panel_df,
+                x="decision_type",
+                y="percent",
+                order=decision_types,
+                hue="decision_type",
+                palette=palette,
+                legend=False,
+                errorbar="se",
+                err_kws={"linewidth": 1},
+                ax=ax,
+            )
+            ax.spines[["top", "right"]].set_visible(False)
+            # % of all decisions made at this node type
+            n_options_share = panel_df.groupby("subject_ID").n_options_share.first()
+            ax.text(
+                0.98,
+                0.95,
+                f"{100 * n_options_share.mean():.0f}% of all",
+                transform=ax.transAxes,
+                ha="right",
+                va="top",
+                fontsize=7,
+            )
+            ax.set_xlabel("")
+            ax.set_ylabel(n_opts if j == 0 else "")
+            if i == 0:
+                ax.set_title(maze.replace("_", " "))
+            if print_stats:
+                print(
+                    f"{maze} | {n_opts} ({100 * n_options_share.mean():.1f} ± {100 * n_options_share.sem():.1f}% "
+                    "of all decisions)"
+                )
+                stats = panel_df.groupby("decision_type", sort=False).percent.agg(["mean", "sem"])
+                for decision_type, row in stats.iterrows():
+                    print(f"  {decision_type}: {row['mean']:.1f} ± {row['sem']:.1f}%")
+    for ax in axes[-1]:
+        plt.setp(ax.get_xticklabels(), rotation=45, ha="right")
+    axes[0, 0].figure.supylabel("% of decisions at node type", fontsize=plt.rcParams["axes.labelsize"])
+    return axes
+
+
 # %% Internals — filtering
 
 
@@ -361,7 +488,7 @@ def _chance_match_corrected(df, target_strategy):
     behaviour under a no-backtracking model."""
     top = _tied_argmax_mask(df[target_strategy], df.available)
     avail = df.available.values.astype(bool)
-    no_back = (df.backtracking_penalty.values == 0)
+    no_back = df.backtracking_penalty.values == 0
     corrected_avail = avail & no_back
     n_top_corr = (top & corrected_avail).sum(axis=1)
     n_avail_corr = corrected_avail.sum(axis=1).astype(float)
@@ -455,7 +582,7 @@ def _plot_bars_with_chance(ax, per_subj, order, palette, print_stats=True, show_
 
         diff = (pivot_obs[target] - pivot_ch[target]).dropna()
         if len(diff) > 1:
-            t, p = ttest_1samp(diff, popmean=0.0)
+            t, p = ttest_1samp(diff, popmean=0.0, alternative="greater")
             sig = "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else "ns"
             y_top = float(pivot_obs[target].dropna().max())
             ax.text(j, y_top + 0.03, sig, ha="center", va="bottom", fontsize=10)
