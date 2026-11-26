@@ -24,6 +24,7 @@ import pandas as pd
 import networkx as nx
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
+from matplotlib.patches import Patch
 from joblib import Parallel, delayed
 
 from GridMaze.analysis.core import get_sessions as gs
@@ -109,16 +110,17 @@ def plot_occupancy_maps(
     maze_names=("maze_1", "maze_2", "rooms_maze"),
     cmap="Blues",
     below_color="#e8743b",
+    unavailable_color="silver",
     node_size=25,
     edge_size=4,
     axes=None,
 ):
     """
     Occupancy maps, one row per maze: place (all directions), then each movement direction (N, E, S, W; locations
-    where that direction is not possible are left blank). Values are the session average for subject_ID, or the
-    average of subject averages if subject_ID is None (per-session distributions: see plot_occupancy_cdfs). Log
-    colour scale shared by all maps; bins below min_value (1 s inclusion threshold for time, 1 = unvisited for
-    visits / trials) are shown in below_color.
+    where that direction is not possible are shown in unavailable_color). Values are the session average for
+    subject_ID, or the average of subject averages if subject_ID is None (per-session distributions: see
+    plot_occupancy_cdfs). Log colour scale shared by all maps; bins below min_value (1 s inclusion threshold for
+    time, 1 = unvisited for visits / trials) are shown in below_color.
     Returns axes [maze x (place, N, E, S, W)]
     """
     directions = ["all", "N", "E", "S", "W"]
@@ -136,8 +138,8 @@ def plot_occupancy_maps(
         _, axes = plt.subplots(
             len(maze_names), len(directions), figsize=(1.6 * len(directions), 1.6 * len(maze_names)), squeeze=False
         )
-    # single hue ramp without its lightest end (so low values stand out from the silhouette)
-    colormap = mcolors.LinearSegmentedColormap.from_list("occupancy", plt.get_cmap(cmap)(np.linspace(0.25, 1, 256)))
+    # single hue ramp without its lightest end (so low values stay clearly blue next to unavailable locations)
+    colormap = mcolors.LinearSegmentedColormap.from_list("occupancy", plt.get_cmap(cmap)(np.linspace(0.35, 1, 256)))
     colormap = colormap.with_extremes(under=below_color, bad=below_color)  # bad = 0 on the log scale
     norm = mcolors.LogNorm(vmin=min_value, vmax=mean_df.loc[list(maze_names)].max())
     for maze_name, row_axes in zip(maze_names, axes):
@@ -146,7 +148,7 @@ def plot_occupancy_maps(
         node_positions = nx.get_node_attributes(simple_maze, "position")
         for direction, ax in zip(directions, row_axes):
             mp.plot_simple_maze_silhouette(
-                simple_maze, ax, color="whitesmoke", node_size=node_size, edge_size=edge_size
+                simple_maze, ax, color=unavailable_color, node_size=node_size, edge_size=edge_size
             )
             values = mean_df.loc[maze_name].xs(direction, level="direction")
             coord2color = dict(zip(values.index.map(label2coord), colormap(norm(values.to_numpy()))))
@@ -166,11 +168,19 @@ def plot_occupancy_maps(
                 ax.set_title({"all": "place", "N": "N ↑", "E": "E →", "S": "S ↓", "W": "W ←"}[direction], fontsize=9)
         row_axes[0].text(-0.1, 0.5, maze_name, transform=row_axes[0].transAxes, rotation=90, ha="right", va="center")
     cbar = axes[0][0].figure.colorbar(
-        plt.cm.ScalarMappable(norm=norm, cmap=colormap), ax=axes, extend="min", shrink=0.4, aspect=15, pad=0.02
+        plt.cm.ScalarMappable(norm=norm, cmap=colormap), ax=axes, shrink=0.4, aspect=15, pad=0.02
     )
     cbar.set_label(measure2label[measure])
     cbar.outline.set_visible(False)
-    cbar.ax.text(0.5, -0.09, f"< {min_value:g}", transform=cbar.ax.transAxes, ha="center", va="top", fontsize=8)
+    unit = {"time": "s", "visits": "visit", "trials": "trial"}[measure]
+    cbar.ax.legend(
+        handles=[
+            Patch(color=below_color, label=f"< {min_value:g} {unit}"),
+            Patch(color=unavailable_color, label="direction\nnot possible"),
+        ],
+        loc="upper left", bbox_to_anchor=(0, -0.06), frameon=False, fontsize=8, handlelength=1, handletextpad=0.4,
+        borderaxespad=0,
+    )  # fmt: skip
     return axes
 
 
