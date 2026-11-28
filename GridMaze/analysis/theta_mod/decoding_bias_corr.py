@@ -17,11 +17,17 @@ Place- and distance-tuned neurons are disjoint sets: each cell is assigned to
 the pool of its dominant (larger, positive) neGLM CPD, so the two decoders are
 independent. A cell tuned to both is routed to its stronger variable rather than
 discarded, so more cells are usable than a strict exclude-both criterion.
+
+Circular-shift null (get_null_corr_df): the full analysis rerun with spike counts
+circularly shifted against behaviour at the very start (get_input_data), either all
+units together ("joint") or the place- and distance-tuned pools by independent offsets
+("separate"). Kept per (shift, session) as the sums needed for Pearson r.
 """
 
 # %% Imports
 import json
 import copy
+import zlib
 import numpy as np
 import pandas as pd
 import networkx as nx
@@ -54,6 +60,7 @@ with open(EXPERIMENT_INFO_PATH / "subject_IDs.json", "r") as input_file:
 
 def plot_decoding_error_corr(
     results_df,
+    null_dfs=None,
     maze_names=("maze_1", "maze_2"),
     good_sessions_only=True,
     regress_out_displacement=False,
@@ -70,6 +77,9 @@ def plot_decoding_error_corr(
     """Per-subject correlation between place and distance signed errors.
 
     Parameters:
+      null_dfs: optional {shift_mode: get_null_corr_df(shift_mode)}. If given, print_stats also
+        prints the circular-shift permutation test of the cross-subject mean r (the nulls were run
+        with the default options below, so only compare them with those).
       regress_out_displacement / regress_out_speed / regress_out_head_direction:
         if True, residualise each covariate out of both signed errors per subject
         before computing the correlation. Multiple flags are stacked into a
@@ -80,39 +90,18 @@ def plot_decoding_error_corr(
         is below this threshold. Useful for filtering low-confidence predictions.
       corr_method: "pearson" or "spearman".
     """
-    df = results_df.copy()
-    if maze_names is not None:
-        df = df[df.maze_name.isin(maze_names)]
-    if good_sessions_only:
-        df = df[df.good_session]
-    if min_neurons is not None:
-        df = df[df.n_place_neurons >= min_neurons]
-        df = df[df.n_distance_neurons >= min_neurons]
-    if min_confidence is not None and "max_p_loc" in df.columns:
-        df = df[(df.max_p_loc >= min_confidence) & (df.max_p_dist >= min_confidence)]
-    df = df[df.all_envelope_defined_place & df.all_envelope_defined_dist]
-    df = df.dropna(subset=["signed_error_place", "signed_error_dist"])
-
-    corr_fn = spearmanr if corr_method == "spearman" else pearsonr
-
-    subject_corrs = []
-    for subject_ID, sdf in df.groupby("subject_ID"):
-        covariates = []
-        if regress_out_displacement and "displacement" in sdf.columns:
-            covariates.append(sdf.displacement.values)
-        if regress_out_speed and "speed" in sdf.columns:
-            covariates.append(sdf.speed.values)
-        if regress_out_head_direction and "head_direction" in sdf.columns:
-            hd_rad = np.deg2rad(sdf.head_direction.values)
-            covariates.append(np.sin(hd_rad))
-            covariates.append(np.cos(hd_rad))
-        res = _one_corr(sdf, corr_fn, covariates if covariates else None)
-        if res is None or not np.isfinite(res[0]):
-            continue
-        subject_corrs.append((subject_ID, res[0], res[1]))
-
-    _, corrs, _ = zip(*subject_corrs)
-    corrs = np.array(corrs)
+    subject_corrs = get_subject_corrs(
+        results_df,
+        maze_names=maze_names,
+        good_sessions_only=good_sessions_only,
+        regress_out_displacement=regress_out_displacement,
+        regress_out_speed=regress_out_speed,
+        regress_out_head_direction=regress_out_head_direction,
+        min_neurons=min_neurons,
+        min_confidence=min_confidence,
+        corr_method=corr_method,
+    )
+    corrs = subject_corrs.r.to_numpy()
 
     if ax is None:
         _, ax = plt.subplots(1, 1, figsize=(0.5, 2))
@@ -150,12 +139,122 @@ def plot_decoding_error_corr(
 
     if print_stats:
         print(f"per-subject {corr_method} corr (place ↔ distance, signed):")
-        for subject_ID, r_subj, p_subj in subject_corrs:
-            print(f"  {subject_ID}: r={r_subj:+.3f}, p={p_subj:.4f}")
+        for subject_ID, row in subject_corrs.iterrows():
+            print(f"  {subject_ID}: r={row.r:+.3f}, p={row.p:.4f}")
         t, p = ttest_1samp(corrs, 0, alternative="greater")
         print(f"mean={corrs.mean():.3f}, sem={corrs.std()/np.sqrt(len(corrs)):.3f}, t={t:.3f}, p={p:.4f}")
+        if null_dfs is not None:
+            for shift_mode, null_df in null_dfs.items():
+                _print_null_stats(shift_mode, corrs.mean(), get_null_mean_corrs(results_df, null_df, maze_names))
 
     return ax
+
+
+def plot_null_corr(
+    results_df,
+    null_dfs,
+    maze_names=("maze_1", "maze_2"),
+    n_bins=40,
+    null_colors=("k", "grey"),
+    color="indigo",
+    print_stats=True,
+    ax=None,
+):
+    """Histogram the circular-shift nulls of the cross-subject mean correlation vs the real value.
+
+    As in plot_decoding_error_corr, the place ↔ distance correlation is computed per subject
+    (samples pooled over sessions) and averaged across subjects, for the real data and for each
+    shift (get_null_mean_corrs). `null_dfs`: {shift_mode: get_null_corr_df(shift_mode)}, one
+    histogram each, coloured by `null_colors`. p-values are two-sided against the null mean, as in
+    variance_explained_null.plot_rotation_null.
+    """
+    subject_corrs = get_subject_corrs(results_df, maze_names=maze_names)
+    real_mean = subject_corrs.r.mean()
+    real_sem = subject_corrs.r.std(ddof=1) / np.sqrt(len(subject_corrs))
+    null_means = {
+        shift_mode: get_null_mean_corrs(results_df, null_df, maze_names) for shift_mode, null_df in null_dfs.items()
+    }
+    # shared bins so the nulls are comparable
+    edges = np.histogram_bin_edges(np.concatenate(list(null_means.values())), bins=n_bins)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+
+    if ax is None:
+        _, ax = plt.subplots(1, 1, figsize=(4, 3))
+    ax.spines[["top", "right"]].set_visible(False)
+    for (shift_mode, means), null_color in zip(null_means.items(), null_colors):
+        counts, _ = np.histogram(means, bins=edges)
+        ax.fill_between(centers, counts, color=null_color, alpha=0.5, linewidth=0, label=f"{shift_mode} shift")
+    ax.axvline(real_mean, color=color, lw=2, label=f"real={real_mean:.3f}±{real_sem:.3f}")
+    ax.set_xlabel("correlation\n(place ↔ distance, signed)")
+    ax.set_ylabel("# shifts")
+    ax.set_ylim(bottom=0)
+    ax.legend(fontsize=8, frameon=False)
+
+    if print_stats:
+        print(f"cross-subject mean corr (n_subjects={len(subject_corrs)}): real={real_mean:.4f} ± {real_sem:.4f}")
+        for shift_mode, means in null_means.items():
+            _print_null_stats(shift_mode, real_mean, means)
+
+    return ax
+
+
+def _print_null_stats(shift_mode, real_mean, null_means):
+    """Print one circular-shift null of the cross-subject mean r against the real value. Two-sided
+    p against the null mean: the fraction of shifts at least as extreme as the real value."""
+    centre = null_means.mean()
+    n_extreme = int((np.abs(null_means - centre) >= np.abs(real_mean - centre)).sum())
+    print(
+        f"{shift_mode} shift null: mean={centre:.4f}, std={null_means.std():.4f}, n_shifts={len(null_means)}; "
+        f"real mean={real_mean:.4f}, p={n_extreme / len(null_means):.4f} ({n_extreme}/{len(null_means)} as extreme)"
+    )
+
+
+def get_subject_corrs(
+    results_df,
+    maze_names=("maze_1", "maze_2"),
+    good_sessions_only=True,
+    regress_out_displacement=False,
+    regress_out_speed=False,
+    regress_out_head_direction=False,
+    min_neurons=None,
+    min_confidence=None,
+    corr_method="pearson",
+):
+    """Per-subject correlation between place and distance signed errors, with samples pooled over
+    sessions (options as in plot_decoding_error_corr).
+    Returns df [subjects x (r, p)]
+    """
+    df = results_df.copy()
+    if maze_names is not None:
+        df = df[df.maze_name.isin(maze_names)]
+    if good_sessions_only:
+        df = df[df.good_session]
+    if min_neurons is not None:
+        df = df[df.n_place_neurons >= min_neurons]
+        df = df[df.n_distance_neurons >= min_neurons]
+    if min_confidence is not None and "max_p_loc" in df.columns:
+        df = df[(df.max_p_loc >= min_confidence) & (df.max_p_dist >= min_confidence)]
+    df = df[df.all_envelope_defined_place & df.all_envelope_defined_dist]
+    df = df.dropna(subset=["signed_error_place", "signed_error_dist"])
+
+    corr_fn = spearmanr if corr_method == "spearman" else pearsonr
+
+    subject_corrs = []
+    for subject_ID, sdf in df.groupby("subject_ID"):
+        covariates = []
+        if regress_out_displacement and "displacement" in sdf.columns:
+            covariates.append(sdf.displacement.values)
+        if regress_out_speed and "speed" in sdf.columns:
+            covariates.append(sdf.speed.values)
+        if regress_out_head_direction and "head_direction" in sdf.columns:
+            hd_rad = np.deg2rad(sdf.head_direction.values)
+            covariates.append(np.sin(hd_rad))
+            covariates.append(np.cos(hd_rad))
+        res = _one_corr(sdf, corr_fn, covariates if covariates else None)
+        if res is None or not np.isfinite(res[0]):
+            continue
+        subject_corrs.append((subject_ID, res[0], res[1]))
+    return pd.DataFrame(subject_corrs, columns=["subject_ID", "r", "p"]).set_index("subject_ID")
 
 
 def _one_corr(sdf, corr_fn, covariates=None):
@@ -306,6 +405,8 @@ def get_session_decoding_error_corr_df(
     include_center=True,
     multi_bin_K=0,
     good_session_chance_mult=2.0,
+    shift_seed=None,
+    shift_mode="joint",
     verbose=True,
 ):
     """LOO per-trial CV. Fits place + distance decoders on independent
@@ -317,6 +418,10 @@ def get_session_decoding_error_corr_df(
     reg search runs per outer LOO fold (independent per decoder). Otherwise
     treated as a fixed float applied to all folds and both decoders — skips the
     reg search entirely.
+
+    `shift_seed` / `shift_mode`: circular-shift null (see get_input_data). "joint"
+    shifts all units by one offset, "separate" shifts the place- and distance-tuned
+    pools by independent offsets.
     """
     if distance_tuned is None or place_tuned is None:
         distance_tuned, place_tuned = get_tuned_neurons()
@@ -330,6 +435,8 @@ def get_session_decoding_error_corr_df(
         resolution=resolution,
         envelope=envelope,
         max_steps_to_goal=max_steps_to_goal,
+        shift_seed=shift_seed,
+        shift_pools={"joint": None, "separate": [place_tuned, distance_tuned]}[shift_mode],
     )
     if len(input_df) == 0:
         return None
@@ -526,6 +633,130 @@ def get_session_decoding_error_corr_df(
     return out
 
 
+# %% circular-shift null
+
+
+def get_null_corr_df(
+    shift_mode="joint",
+    n_shifts=1000,
+    shifts_per_task=50,
+    n_jobs=-1,
+    save=False,
+    verbose=True,
+    **session_kwargs,
+):
+    """Populate (or load cached) circular-shift null over the sessions of the real run.
+
+    Each shift reruns the full session analysis with spike counts circularly shifted
+    against behaviour at the start (get_input_data). Shift i uses shift_seed=i in every
+    session, so pooling sessions within a shift gives one permutation of the per-subject
+    correlation. Tasks are (session, chunk of `shifts_per_task` shifts), each loading its
+    session once. `**session_kwargs` as in get_decoding_error_corr_df.
+
+    Per (shift, session) only the sums needed for Pearson r are kept, over the samples
+    plot_decoding_error_corr uses (both envelopes defined), so per-subject r pooled over
+    sessions can be computed exactly from them.
+    Returns df [n_shifts * n_sessions x (shift_seed, session info, sums, decoder accuracies)]
+    """
+    save_path = RESULTS_DIR / f"decoding_bias_corr_null_{shift_mode}.parquet"
+    if save_path.exists() and not save:
+        if verbose:
+            print(f"Loading cached results from {save_path} ...")
+        return pd.read_parquet(save_path)
+
+    # sessions of the real run
+    sessions_df = (
+        get_decoding_error_corr_df(verbose=False)
+        .groupby("session_name")[["subject_ID", "maze_name", "day_on_maze"]]
+        .first()
+        .reset_index()
+    )
+    distance_tuned, place_tuned = get_tuned_neurons()
+    seed_chunks = np.array_split(np.arange(n_shifts), int(np.ceil(n_shifts / shifts_per_task)))
+    if verbose:
+        print(f"{len(sessions_df)} sessions x {n_shifts} {shift_mode} shifts, {len(sessions_df) * len(seed_chunks)} tasks")
+    dfs = Parallel(n_jobs=n_jobs, verbose=10 if verbose else 0)(
+        delayed(_process_null_shifts)(row, seeds, shift_mode, distance_tuned, place_tuned, session_kwargs)
+        for row in sessions_df.itertuples()
+        for seeds in seed_chunks
+    )
+    null_df = pd.concat(dfs, ignore_index=True).sort_values(["shift_seed", "session_name"], ignore_index=True)
+    if save:
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        null_df.to_parquet(save_path)
+        if verbose:
+            print(f"Saved results to {save_path}.")
+    return null_df
+
+
+def _process_null_shifts(row, shift_seeds, shift_mode, distance_tuned, place_tuned, session_kwargs):
+    """Load one session and run it once per shift seed. Returns df [shifts x sums]."""
+    session = gs.get_maze_sessions(
+        subject_IDs=[row.subject_ID],
+        maze_names=[row.maze_name],
+        days_on_maze=[int(row.day_on_maze)],
+        with_data=["navigation_df", "cluster_metrics", "trials_df", "navigation_spike_counts_df"],
+    )
+    records = []
+    for shift_seed in shift_seeds:
+        out = get_session_decoding_error_corr_df(
+            session,
+            distance_tuned=distance_tuned,
+            place_tuned=place_tuned,
+            shift_seed=int(shift_seed),
+            shift_mode=shift_mode,
+            verbose=False,
+            **session_kwargs,
+        )
+        if out is None:
+            continue
+        # samples kept by plot_decoding_error_corr
+        kept = out[out.all_envelope_defined_place & out.all_envelope_defined_dist]
+        kept = kept.dropna(subset=["signed_error_place", "signed_error_dist"])
+        x = kept.signed_error_place.to_numpy()
+        y = kept.signed_error_dist.to_numpy()
+        records.append(
+            {
+                "shift_seed": int(shift_seed),
+                "session_name": row.session_name,
+                "subject_ID": row.subject_ID,
+                "maze_name": row.maze_name,
+                "day_on_maze": row.day_on_maze,
+                "n_samples": len(x),
+                "sum_place": x.sum(),
+                "sum_dist": y.sum(),
+                "sum_place_sq": (x**2).sum(),
+                "sum_dist_sq": (y**2).sum(),
+                "sum_place_dist": (x * y).sum(),
+                "place_acc_mean": out.place_acc_mean.iloc[0],
+                "place_chance": out.place_chance.iloc[0],
+                "dist_acc_mean": out.dist_acc_mean.iloc[0],
+                "dist_chance": out.dist_chance.iloc[0],
+            }
+        )
+    return pd.DataFrame(records)
+
+
+def get_null_mean_corrs(results_df, null_df, maze_names=("maze_1", "maze_2")):
+    """Cross-subject mean place ↔ distance correlation for each shift of a circular-shift null.
+
+    Uses the sessions plot_decoding_error_corr uses by default (`maze_names`, good in the real run)
+    and pools the saved per-session sums within subject, so each subject's r is exactly the Pearson
+    r over its pooled samples.
+    Returns Series [n_shifts] of the mean r across subjects
+    """
+    good_sessions = results_df.loc[results_df.good_session, "session_name"].unique()
+    df = null_df[null_df.maze_name.isin(maze_names) & null_df.session_name.isin(good_sessions)]
+    sums = df.groupby(["shift_seed", "subject_ID"])[
+        ["n_samples", "sum_place", "sum_dist", "sum_place_sq", "sum_dist_sq", "sum_place_dist"]
+    ].sum()
+    n = sums.n_samples
+    cov = n * sums.sum_place_dist - sums.sum_place * sums.sum_dist
+    var_place = n * sums.sum_place_sq - sums.sum_place**2
+    var_dist = n * sums.sum_dist_sq - sums.sum_dist**2
+    return (cov / np.sqrt(var_place * var_dist)).groupby("shift_seed").mean()
+
+
 # %% input data
 
 
@@ -534,15 +765,32 @@ def get_input_data(
     resolution=0.2,
     envelope=2,
     max_steps_to_goal=24,
+    shift_seed=None,
+    shift_pools=None,
 ):
     """Downsampled nav + spike df with place AND distance ±envelope columns.
 
     Returned df has 2-level columns (the third "" placeholder is dropped at the
     end so the helpers can do `input_df.spike_count`, `test_df["past"][i]`, etc).
+
+    `shift_seed` (int, optional): circular-shift null. Before anything else, spike
+    counts are rolled against behaviour by an offset drawn uniformly over the whole
+    session (rng seeded by shift_seed and the session name). All units move together,
+    unless `shift_pools` (list of cluster-ID arrays) is given: then each pool gets its
+    own offset.
     """
     navigation_df = session.navigation_df.copy()
     spike_counts_df = session.navigation_spike_counts_df.copy()
     spike_counts_df.reset_index(inplace=True, drop=True)
+    # circular-shift null: roll spike counts against behaviour
+    if shift_seed is not None:
+        rng = np.random.default_rng([shift_seed, zlib.crc32(session.name.encode())])
+        cluster_IDs = spike_counts_df.columns.get_level_values(1)
+        for pool in [cluster_IDs] if shift_pools is None else shift_pools:
+            cols = np.isin(cluster_IDs, pool)
+            spike_counts_df.loc[:, cols] = np.roll(
+                spike_counts_df.loc[:, cols].to_numpy(), rng.integers(len(spike_counts_df)), axis=0
+            )
     spike_counts_df.columns = pd.MultiIndex.from_tuples([(*c, "") for c in spike_counts_df.columns])
 
     keep_clusters = gc.filter_clusters(
