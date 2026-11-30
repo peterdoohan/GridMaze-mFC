@@ -40,13 +40,11 @@ def get_habit_values_no_history(
     # exclude current session
     data_df = data_df[data_df.session_name != session.name]
     simple_maze = session.simple_maze()
-    all_state_actions = mr.get_maze_place_direction_pairs(simple_maze, edges=False)
-    state_action_counts = data_df.groupby(["maze_position", "action"]).size()
-    missing_state_actions = list(set(all_state_actions) - set(state_action_counts.index.to_list()))
-    if len(missing_state_actions) > 0:
-        state_action_counts = pd.concat(
-            [state_action_counts, pd.Series(index=pd.MultiIndex.from_tuples(missing_state_actions), data=0)],
-        )
+    # tally state-action counts, including ones never taken (reindex keeps the level names concat dropped)
+    all_state_actions = pd.MultiIndex.from_tuples(
+        mr.get_maze_place_direction_pairs(simple_maze, edges=False), names=["maze_position", "action"]
+    )
+    state_action_counts = data_df.groupby(["maze_position", "action"]).size().reindex(all_state_actions, fill_value=0)
     state_action_counts = state_action_counts.reset_index(name="count")
     group_sum = state_action_counts.groupby(["maze_position"])["count"].transform("sum")
     prob = state_action_counts["count"].div(group_sum).fillna(0)
