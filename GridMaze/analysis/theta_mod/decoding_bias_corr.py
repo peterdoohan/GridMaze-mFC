@@ -22,6 +22,11 @@ Circular-shift null (get_null_corr_df): the full analysis rerun with spike count
 circularly shifted against behaviour at the very start (get_input_data), either all
 units together ("joint") or the place- and distance-tuned pools by independent offsets
 ("separate"). Kept per (shift, session) as the sums needed for Pearson r.
+
+Split-half decoder-noise correction (get_split_half_df, get_split_half_corrs): each tuned
+pool is split into random disjoint halves and the analysis rerun on each half. Agreement
+between halves of a pool measures decoder reliability, used to correct the place ↔ distance
+correlation for decoder noise (classical correction for attenuation, Spearman 1904).
 """
 
 # %% Imports
@@ -207,6 +212,70 @@ def _print_null_stats(shift_mode, real_mean, null_means):
         f"{shift_mode} shift null: mean={centre:.4f}, std={null_means.std():.4f}, n_shifts={len(null_means)}; "
         f"real mean={real_mean:.4f}, p={n_extreme / len(null_means):.4f} ({n_extreme}/{len(null_means)} as extreme)"
     )
+
+
+def plot_split_half_model(
+    results_df,
+    split_df,
+    maze_names=("maze_1", "maze_2"),
+    regress_out_displacement=False,
+    color="indigo",
+    n_boot=10_000,
+    ax=None,
+    print_stats=True,
+):
+    """Decoder-noise (attenuation) model: place ↔ distance correlation against decoder reliability.
+
+    x = sqrt(rel_place * rel_dist), y = place ↔ distance r (get_split_half_corrs). Per subject
+    (grey), the half-pool point (open) fixes the corrected r, the slope of a line through the
+    origin; the model predicts that the full-pool point (filled; reliabilities stepped up by
+    Spearman-Brown) lies on the same line. Coloured: mean ± SEM across subjects of the half- and
+    full-pool points, and the line with the mean corrected r as slope.
+    print_stats: reliabilities, predicted vs observed full-pool r, and corrected r with a
+    one-sided t-test and a bootstrap 95% CI over subjects.
+    """
+    corrs = get_split_half_corrs(results_df, split_df, maze_names, regress_out_displacement)
+    corrs["half_x"] = np.sqrt(corrs.rel_place * corrs.rel_dist)
+    sem = lambda x: x.std(ddof=1) / np.sqrt(len(x))
+    x_max = 1.1 * corrs.ceiling.max()
+
+    if ax is None:
+        _, ax = plt.subplots(1, 1, figsize=(2, 2))
+    ax.spines[["top", "right"]].set_visible(False)
+    # subjects
+    for row in corrs.itertuples():
+        ax.plot([0, row.ceiling], [0, row.corrected_r * row.ceiling], color="grey", alpha=0.4, lw=1)
+        ax.scatter(row.half_x, row.cross_half, s=15, facecolors="none", edgecolors="grey", zorder=5)
+        ax.scatter(row.ceiling, row.full_obs, s=15, color="grey", zorder=5)
+    # mean ± SEM across subjects
+    ax.plot([0, x_max], [0, corrs.corrected_r.mean() * x_max], color=color, lw=1.5)
+    for x, y, filled, label in [("half_x", "cross_half", False, "half pools"), ("ceiling", "full_obs", True, "full pools")]:
+        ax.errorbar(
+            corrs[x].mean(), corrs[y].mean(), xerr=sem(corrs[x]), yerr=sem(corrs[y]), fmt="o", markersize=6,
+            color=color, mfc=color if filled else "white", mew=1.5, zorder=10, label=label,
+        )
+    ax.set_xlim(0, x_max)
+    ax.set_ylim(bottom=0)
+    ax.set_xlabel("decoder reliability\n√(rel_place × rel_dist)")
+    ax.set_ylabel("correlation\n(place ↔ distance, signed)")
+    ax.legend(fontsize=8, frameon=False)
+
+    if print_stats:
+        print(f"split-half decoder-noise correction (n_subjects={len(corrs)}, mean ± SEM):")
+        print(f"  reliability, half pools: place {corrs.rel_place.mean():.3f} ± {sem(corrs.rel_place):.3f}, "
+              f"distance {corrs.rel_dist.mean():.3f} ± {sem(corrs.rel_dist):.3f}; "
+              f"noise ceiling, full pools {corrs.ceiling.mean():.3f} ± {sem(corrs.ceiling):.3f}")
+        print(f"  r half pools {corrs.cross_half.mean():.4f} ± {sem(corrs.cross_half):.4f}; "
+              f"r full pools {corrs.full_obs.mean():.4f} ± {sem(corrs.full_obs):.4f} "
+              f"(predicted from halves {corrs.full_pred.mean():.4f} ± {sem(corrs.full_pred):.4f})")
+        for subject_ID, row in corrs.iterrows():
+            print(f"  {subject_ID}: measured r={row.full_obs:+.3f}, corrected r={row.corrected_r:+.3f}")
+        boot = np.random.default_rng(0).choice(corrs.corrected_r.to_numpy(), size=(n_boot, len(corrs))).mean(axis=1)
+        t, p = ttest_1samp(corrs.corrected_r, 0, alternative="greater")
+        print(f"corrected r={corrs.corrected_r.mean():.4f} ± {sem(corrs.corrected_r):.4f}, "
+              f"95% bootstrap CI [{np.percentile(boot, 2.5):.4f}, {np.percentile(boot, 97.5):.4f}], t={t:.3f}, p={p:.4f}")
+
+    return ax
 
 
 def get_subject_corrs(
@@ -755,6 +824,153 @@ def get_null_mean_corrs(results_df, null_df, maze_names=("maze_1", "maze_2")):
     var_place = n * sums.sum_place_sq - sums.sum_place**2
     var_dist = n * sums.sum_dist_sq - sums.sum_dist**2
     return (cov / np.sqrt(var_place * var_dist)).groupby("shift_seed").mean()
+
+
+# %% split-half noise ceiling
+
+
+def get_split_half_df(n_draws=10, n_jobs=-1, save=False, verbose=True):
+    """Populate (or load cached) split-half decoders over the sessions of the real run.
+
+    Each draw splits a session's place- and distance-tuned pools into random disjoint halves
+    (A, B) and reruns the session analysis on each half, giving per-sample biases from four
+    independent decoders on the real run's test samples (default session parameters).
+    get_split_half_corrs turns these into decoder reliabilities and a noise-corrected
+    place ↔ distance correlation. `sample` indexes the session's rows in the real results.
+    Returns df [n_draws * samples x (session_name, draw, sample, place_A, dist_A, place_B,
+    dist_B, envelope_defined)]
+    """
+    save_path = RESULTS_DIR / "decoding_bias_corr_split_half_df.parquet"
+    if save_path.exists() and not save:
+        if verbose:
+            print(f"Loading cached results from {save_path} ...")
+        return pd.read_parquet(save_path)
+
+    results_df = get_decoding_error_corr_df(verbose=False)
+    sessions_df = (
+        results_df.groupby("session_name")[
+            ["subject_ID", "maze_name", "day_on_maze", "n_place_neurons", "n_distance_neurons"]
+        ]
+        .first()
+        .reset_index()
+    )
+    distance_tuned, place_tuned = get_tuned_neurons()
+    if verbose:
+        print(f"{len(sessions_df)} sessions x {n_draws} split-half draws")
+    dfs = Parallel(n_jobs=n_jobs, verbose=10 if verbose else 0)(
+        delayed(_process_split_half)(
+            row,
+            results_df.loc[results_df.session_name == row.session_name, ["trial", "loc", "dist_cur"]],
+            n_draws,
+            distance_tuned,
+            place_tuned,
+        )
+        for row in sessions_df.itertuples()
+    )
+    split_df = pd.concat(dfs, ignore_index=True)
+    if save:
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        split_df.to_parquet(save_path)
+        if verbose:
+            print(f"Saved results to {save_path}.")
+    return split_df
+
+
+def _process_split_half(row, real_keys, n_draws, distance_tuned, place_tuned):
+    """Load one session and run the session analysis on random disjoint halves of its place- and
+    distance-tuned pools, once per draw. Returns df [n_draws * samples x half-pool biases]"""
+    session = gs.get_maze_sessions(
+        subject_IDs=[row.subject_ID],
+        maze_names=[row.maze_name],
+        days_on_maze=[int(row.day_on_maze)],
+        with_data=["navigation_df", "cluster_metrics", "trials_df", "navigation_spike_counts_df"],
+    )
+    # usable pools as in get_session_decoding_error_corr_df with its defaults (tuned units above 0.5 Hz)
+    input_df = get_input_data(session, resolution=0.1, envelope=1, max_steps_to_goal=16)
+    units = np.array(input_df.spike_count.columns)
+    units = units[input_df.spike_count.to_numpy().mean(0) / 0.1 > 0.5]
+    place_units = units[np.isin(units, place_tuned)]
+    dist_units = units[np.isin(units, distance_tuned)]
+    assert (len(place_units), len(dist_units)) == (row.n_place_neurons, row.n_distance_neurons), (
+        f"{row.session_name}: tuned pools differ from the real run"
+    )
+    real_keys = real_keys.reset_index(drop=True)
+
+    records = []
+    for draw in range(n_draws):
+        rng = np.random.default_rng([draw, zlib.crc32(session.name.encode())])
+        place_perm, dist_perm = rng.permutation(place_units), rng.permutation(dist_units)
+        halves = {
+            "A": (place_perm[: len(place_perm) // 2], dist_perm[: len(dist_perm) // 2]),
+            "B": (place_perm[len(place_perm) // 2 :], dist_perm[len(dist_perm) // 2 :]),
+        }
+        df = pd.DataFrame({"session_name": session.name, "draw": draw, "sample": np.arange(len(real_keys))})
+        envelope_defined = np.ones(len(real_keys), dtype=bool)
+        for half, (half_place_units, half_dist_units) in halves.items():
+            out = get_session_decoding_error_corr_df(
+                session, distance_tuned=half_dist_units, place_tuned=half_place_units, min_neurons=1, verbose=False
+            ).reset_index(drop=True)
+            assert out[["trial", "loc", "dist_cur"]].equals(real_keys), f"{session.name}: test samples differ"
+            df[f"place_{half}"] = out.signed_error_place.to_numpy(np.float32)
+            df[f"dist_{half}"] = out.signed_error_dist.to_numpy(np.float32)
+            envelope_defined &= (out.all_envelope_defined_place & out.all_envelope_defined_dist).to_numpy()
+        df["envelope_defined"] = envelope_defined
+        records.append(df)
+    return pd.concat(records, ignore_index=True)
+
+
+def get_split_half_corrs(results_df, split_df, maze_names=("maze_1", "maze_2"), regress_out_displacement=False):
+    """Decoder-noise-corrected place ↔ distance correlation per subject.
+
+    For each draw, samples are pooled over a subject's sessions (maze_names, good in the real
+    run, as in plot_decoding_error_corr) and four half-pool decoders compared: split-half
+    reliability within each pool (rel_place = r(place_A, place_B), rel_dist), the cross-pool r
+    at half pools (mean of the four place_X, dist_Y pairs) and the observed full-pool r.
+    Correction for attenuation (Spearman 1904) and its prediction of the full-pool r, with
+    reliabilities stepped up to full pools (Spearman-Brown, sb(rel) = 2 rel / (1 + rel)):
+      corrected_r = cross_half / sqrt(rel_place * rel_dist)
+      full_pred = corrected_r * ceiling,  ceiling = sqrt(sb(rel_place) * sb(rel_dist))
+    Within-pool reliability includes variability shared within a pool, so corrected_r is a lower
+    bound. Optionally regresses displacement out of all biases per subject first.
+    Returns df [subjects x (n_samples, rel_place, rel_dist, cross_half, full_obs, ceiling,
+    corrected_r, full_pred)], averaged over draws
+    """
+    real_cols = [
+        "subject_ID", "maze_name", "good_session", "displacement", "signed_error_place", "signed_error_dist",
+        "all_envelope_defined_place", "all_envelope_defined_dist",
+    ]
+    real = results_df[["session_name"] + real_cols].assign(sample=results_df.groupby("session_name").cumcount())
+    df = split_df.merge(real, on=["session_name", "sample"])
+    df = df[df.maze_name.isin(maze_names) & df.good_session & df.envelope_defined]
+    df = df[df.all_envelope_defined_place & df.all_envelope_defined_dist]
+    bias_cols = ["signed_error_place", "signed_error_dist", "place_A", "dist_A", "place_B", "dist_B"]
+    df = df.dropna(subset=bias_cols)
+
+    sb = lambda rel: 2 * rel / (1 + rel)
+    records = []
+    for (subject_ID, draw), sdf in df.groupby(["subject_ID", "draw"]):
+        biases = sdf[bias_cols].astype(float)
+        if regress_out_displacement:
+            biases = pd.DataFrame({c: _residualise(biases[c], sdf.displacement) for c in bias_cols}).dropna()
+        R = biases.corr()
+        rel_place, rel_dist = R.loc["place_A", "place_B"], R.loc["dist_A", "dist_B"]
+        cross_half = np.mean([R.loc[p, d] for p in ("place_A", "place_B") for d in ("dist_A", "dist_B")])
+        ceiling = np.sqrt(sb(rel_place) * sb(rel_dist))
+        corrected_r = cross_half / np.sqrt(rel_place * rel_dist)
+        records.append(
+            {
+                "subject_ID": subject_ID,
+                "n_samples": len(biases),
+                "rel_place": rel_place,
+                "rel_dist": rel_dist,
+                "cross_half": cross_half,
+                "full_obs": R.loc["signed_error_place", "signed_error_dist"],
+                "ceiling": ceiling,
+                "corrected_r": corrected_r,
+                "full_pred": corrected_r * ceiling,
+            }
+        )
+    return pd.DataFrame(records).groupby("subject_ID").mean()
 
 
 # %% input data
