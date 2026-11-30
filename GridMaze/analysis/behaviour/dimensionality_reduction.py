@@ -279,8 +279,8 @@ def get_session_harmonised_sequences(
     if "habit" in policies:
         if subject_decisions_df is None:
             subject_decisions_df = sh.get_subject_decisions_df(session.subject_ID)
-        # first step: action counts per node in the other sessions (as sh.get_habit_values_no_history, which fails
-        # when a node's exit was never taken; walk_to_goal normalises the counts)
+        # first step: action counts per node in the other sessions (as sh.get_habit_values_no_history; walk_to_goal
+        # normalises the counts)
         other_sessions_df = subject_decisions_df[
             (subject_decisions_df.maze_name == session.maze_name) & (subject_decisions_df.session_name != session.name)
         ]

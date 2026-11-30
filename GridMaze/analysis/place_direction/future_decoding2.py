@@ -15,8 +15,10 @@ identically. In the original, past looked better decoded than future because of 
        samples where its own label existed, with new unseeded folds.
 As the original, bins are kept within 30 steps of the goal along the path the animal went on to take, so the analysis
 covers goal-directed navigation rather than off task behaviour.
-Decoding gain = held-out accuracy with spikes minus without, at decision points (as the original: future decoding
-where the next visit is a junction, past decoding where the previous visit is one).
+Decoding gain = held-out decoding with spikes minus without, at decision points (as the original: future decoding
+where the next visit is a junction, past decoding where the previous visit is one). Decoding is scored per sample by
+accuracy (is the most likely place the true one?) or by the predicted probability of the true place, which also counts
+shifts in probability that do not change the most likely place, so is less noisy (stats and plots: `metric`).
 In this file: input data (visits and labels), session decoding, the cross-session driver, past vs future stats and
 plots, and how predictable the past and future labels are from behaviour alone (label entropy and
 predictability).
@@ -189,8 +191,9 @@ def get_session_decoding_df(
     which brings back the past > future asymmetry). Past and future decoders at each offset use the same samples (both
     labels defined) and the same trial folds (drawn once per session, `seed`), so runs with and without the previous
     place pair sample by sample. Offsets run in parallel over `n_jobs`.
-    Returns df [test samples x (sample info, mode, offset, label, lag, correct_baseline, correct_spikes)], one row per
-    sample, mode and offset.
+    Returns df [test samples x (sample info, mode, offset, label, lag, correct_baseline, correct_spikes, p_true_baseline,
+    p_true_spikes)], one row per sample, mode and offset; p_true_* = held-out predicted probability of the true label (0
+    if the label is missing from the training folds).
     """
     input_df = get_input_df(session, max_offset=max_offset)
     baseline = [pd.get_dummies(input_df.place_direction).values]
@@ -248,6 +251,7 @@ def _decode_offset(n, mode2labels, mode2lags, X_feature_sets, column_weights, in
             for feature_set, X in X_feature_sets.items():
                 X = X[pool]
                 correct = np.zeros(len(y), dtype=np.int8)
+                p_true = np.zeros(len(y), dtype=np.float32)
                 for f in range(n_folds):
                     train, test = fold != f, fold == f
                     if not test.any():  # at long offsets, all of a fold's trials can be too short to have both labels
@@ -257,8 +261,12 @@ def _decode_offset(n, mode2labels, mode2lags, X_feature_sets, column_weights, in
                     # tol 1e-3 (sklearn default 1e-4): ~3x faster, held-out accuracy within 0.005 in tests
                     model = LogisticRegression(C=C, class_weight="balanced", tol=1e-3, max_iter=10_000)
                     model.fit(scaler.transform(X[train]) * weights, y[train])
-                    correct[test] = model.predict(scaler.transform(X[test]) * weights) == y[test]
+                    proba = model.predict_proba(scaler.transform(X[test]) * weights)
+                    correct[test] = model.classes_[proba.argmax(axis=1)] == y[test]
+                    true_class = pd.Index(model.classes_).get_indexer(y[test])  # -1: label missing from training folds
+                    p_true[test] = np.where(true_class >= 0, proba[np.arange(len(y[test])), true_class], 0)
                 df[f"correct_{feature_set}"] = correct
+                df[f"p_true_{feature_set}"] = p_true
             dfs.append(df)
     return pd.concat(dfs, ignore_index=True)
 
@@ -337,29 +345,33 @@ def _filter_test_set(df, test_set):
     raise ValueError(f"Unknown test_set: {test_set}.")
 
 
-def get_subject_decoding(decoding_df, measure="gain", test_set="junction", x="offset", min_offset=2):
+def get_subject_decoding(
+    decoding_df, measure="gain", metric="accuracy", test_set="junction", x="offset", min_offset=2
+):
     """
-    Decoding `measure` per subject, mode and x (offset, or lag rounded to 0.5 s): "gain" (accuracy with spikes minus
-    without), "accuracy" (with spikes) or "baseline_accuracy" (without). Samples are pooled over sessions, as
+    Decoding `measure` per subject, mode and x (offset, or lag rounded to 0.5 s): "gain" (decoding with spikes minus
+    without), "spikes" (with spikes) or "baseline" (without), scored by `metric`: "accuracy" (correct_* columns) or
+    "probability" (predicted probability of the true place, p_true_* columns). Samples are pooled over sessions, as
     future_decoding.plot_future_decoding_summary. test_set: "junction" (decision points: future, the next visit is a
     junction; past, the previous visit is one), "junction_no_dead_ends" (the same with junctions that have a dead-end
     arm excluded, get_decision_nodes), "both_junctions" (both, so the same samples for past and future) or "all".
     Returns series [(subject_ID, mode, x)].
     """
     df = _filter_test_set(decoding_df[decoding_df.offset >= min_offset], test_set)
+    column = {"accuracy": "correct", "probability": "p_true"}[metric]
     if measure == "gain":
-        values = df.correct_spikes - df.correct_baseline
+        values = df[f"{column}_spikes"].astype(float) - df[f"{column}_baseline"].astype(float)
     else:
-        values = df[{"accuracy": "correct_spikes", "baseline_accuracy": "correct_baseline"}[measure]].astype(float)
+        values = df[f"{column}_{measure}"].astype(float)
     x_values = df.offset if x == "offset" else (df.lag * 2).round() / 2
     return values.groupby([df.subject_ID, df["mode"], x_values.rename(x)]).mean()
 
 
-def _get_subject_values(decoding_df, measure, test_set, x, min_offset, previous_place=True):
+def _get_subject_values(decoding_df, measure, metric, test_set, x, min_offset, previous_place=True):
     """
-    Per subject `measure` and its axis label: decoding measures (get_subject_decoding) or behavioural ones ("entropy":
-    get_label_entropy, "predictability": get_label_predictability, with the baseline state including the previous place
-    if `previous_place`, to match the decoding run).
+    Per subject `measure` and its axis label: decoding measures scored by `metric` (get_subject_decoding) or
+    behavioural ones, which ignore `metric` ("entropy": get_label_entropy, "predictability": get_label_predictability,
+    with the baseline state including the previous place if `previous_place`, to match the decoding run).
     """
     if measure in ["entropy", "predictability"]:
         if x != "offset":
@@ -369,22 +381,26 @@ def _get_subject_values(decoding_df, measure, test_set, x, min_offset, previous_
             return entropy, "label entropy given\nbaseline state (bits)"
         predictability = get_label_predictability(decoding_df, test_set, min_offset, previous_place)
         return predictability, "behavioural predictability\n(most likely place)"
+    metric_label = {"accuracy": "accuracy", "probability": "p(true place)"}[metric]
     y_labels = {
-        "gain": "decoding gain\n(accuracy)",
-        "accuracy": "decoding accuracy\n(with spikes)",
-        "baseline_accuracy": "decoding accuracy\n(baseline only)",
+        "gain": f"decoding gain\n({metric_label})",
+        "spikes": f"decoding {metric_label}\n(with spikes)",
+        "baseline": f"decoding {metric_label}\n(baseline only)",
     }
-    return get_subject_decoding(decoding_df, measure, test_set, x=x, min_offset=min_offset), y_labels[measure]
+    values = get_subject_decoding(decoding_df, measure, metric, test_set, x=x, min_offset=min_offset)
+    return values, y_labels[measure]
 
 
-def get_past_vs_future_stats(decoding_df, measure="gain", test_set="junction", min_offset=2, previous_place=True):
+def get_past_vs_future_stats(
+    decoding_df, measure="gain", metric="accuracy", test_set="junction", min_offset=2, previous_place=True
+):
     """
-    Paired t-tests across subjects of past vs future `measure` ("gain", "accuracy", "baseline_accuracy":
-    get_subject_decoding; "entropy", "predictability": behavioural, see _get_subject_values) at each offset >=
+    Paired t-tests across subjects of past vs future `measure` ("gain", "spikes", "baseline": get_subject_decoding,
+    scored by `metric`; "entropy", "predictability": behavioural, see _get_subject_values) at each offset >=
     `min_offset` (BH-FDR corrected across offsets) and of the mean over offsets ("mean" row).
     Returns df [offsets + "mean" x (past, future, difference, n_past_higher, n_subjects, t, p, p_fdr)].
     """
-    values = _get_subject_values(decoding_df, measure, test_set, "offset", min_offset, previous_place)[0]
+    values = _get_subject_values(decoding_df, measure, metric, test_set, "offset", min_offset, previous_place)[0]
     values = values.unstack("mode")
     groups = [(n, g.droplevel("offset")) for n, g in values.groupby("offset")]
     groups += [("mean", values.groupby("subject_ID").mean())]
@@ -406,14 +422,14 @@ def get_past_vs_future_stats(decoding_df, measure="gain", test_set="junction", m
     return stats_df
 
 
-def get_gain_vs_zero_stats(decoding_df, test_set="junction", min_offset=2):
+def get_gain_vs_zero_stats(decoding_df, metric="accuracy", test_set="junction", min_offset=2):
     """
-    One-sided one-sample t-tests across subjects of decoding gain (get_subject_decoding) > 0 at each offset >=
-    `min_offset` (spikes are expected to add information, not remove it), for past and future separately (BH-FDR
-    corrected across offsets within each mode).
+    One-sided one-sample t-tests across subjects of decoding gain (get_subject_decoding, scored by `metric`) > 0 at
+    each offset >= `min_offset` (spikes are expected to add information, not remove it), for past and future
+    separately (BH-FDR corrected across offsets within each mode).
     Returns df [(mode, offset) x (gain, n_positive, n_subjects, t, p, p_fdr)].
     """
-    gain = get_subject_decoding(decoding_df, "gain", test_set, min_offset=min_offset)
+    gain = get_subject_decoding(decoding_df, "gain", metric, test_set, min_offset=min_offset)
     stats = {}
     for (mode, n), g in gain.groupby(["mode", "offset"]):
         t, p = ttest_1samp(g, 0, alternative="greater")
@@ -437,6 +453,7 @@ def _star_points(ax, x_values, y_values, p_values, color="k", above=True):
 def plot_past_vs_future(
     decoding_df,
     measure="gain",
+    metric="accuracy",
     test_set="junction",
     x="offset",
     min_offset=2,
@@ -445,14 +462,15 @@ def plot_past_vs_future(
     ax=None,
 ):
     """
-    Past (negative x) and future `measure` (mean +- SEM across subjects, _get_subject_values), against offset in towers
+    Past (negative x) and future `measure` scored by `metric` ("accuracy" or "probability" of the true place; mean +-
+    SEM across subjects, _get_subject_values), against offset in towers
     (2 visits = 1 tower, as future_decoding.plot_future_decoding_summary) or lag (s, up to `max_lag`). For gain against
     offset, stars mark gain above 0 (get_gain_vs_zero_stats: one-sided, BH-FDR corrected across offsets within each
     mode).
     """
-    values, y_label = _get_subject_values(decoding_df, measure, test_set, x, min_offset)
+    values, y_label = _get_subject_values(decoding_df, measure, metric, test_set, x, min_offset)
     if measure == "gain" and x == "offset":
-        p_fdr = get_gain_vs_zero_stats(decoding_df, test_set, min_offset).p_fdr.astype(float)
+        p_fdr = get_gain_vs_zero_stats(decoding_df, metric, test_set, min_offset).p_fdr.astype(float)
     if ax is None:
         _, ax = plt.subplots(1, 1, figsize=(3.5, 2))
     ax.spines[["top", "right"]].set_visible(False)
@@ -473,50 +491,62 @@ def plot_past_vs_future(
     return ax
 
 
-def plot_past_and_future_accuracy(decoding_df, test_set="junction", min_offset=2, colors=("grey", "darkred"), ax=None):
+def plot_past_and_future_decoding(
+    decoding_df, metric="accuracy", test_set="junction", min_offset=2, colors=("grey", "darkred"), ax=None
+):
     """
-    Decoding accuracy with spikes (solid) and of the baseline alone (dashed) for past (negative x) and future visits
-    against offset in towers (mean +- SEM across subjects), with stars above both points at offsets where accuracy with
-    spikes differs between past and future (get_past_vs_future_stats, paired t-test across subjects, BH-FDR corrected
-    across offsets).
+    Decoding (`metric`: "accuracy" or "probability" of the true place) with spikes (solid) and of the baseline alone
+    (dashed) for past (negative x) and future visits against offset in towers (mean +- SEM across subjects), with stars
+    above both points at offsets where decoding with spikes differs between past and future (get_past_vs_future_stats,
+    paired t-test across subjects, BH-FDR corrected across offsets).
     """
     if ax is None:
         _, ax = plt.subplots(1, 1, figsize=(3.5, 2))
     ax.spines[["top", "right"]].set_visible(False)
     ax.axvline(0, color="k", linestyle="--", alpha=0.5)
     top = {}  # highest mean + SEM of the spikes model at each offset, for the stars
-    for measure, line_style, suffix in [("accuracy", "-", ""), ("baseline_accuracy", "--", " (baseline)")]:
-        values = get_subject_decoding(decoding_df, measure, test_set, min_offset=min_offset)
+    for measure, line_style, suffix in [("spikes", "-", ""), ("baseline", "--", " (baseline)")]:
+        values = get_subject_decoding(decoding_df, measure, metric, test_set, min_offset=min_offset)
         for mode, color, sign in [("past", colors[0], -1), ("future", colors[1], 1)]:
             subject_values = values.xs(mode, level="mode").unstack("subject_ID")
             towers = subject_values.index.values / 2
             mean, sem = subject_values.mean(axis=1).values, subject_values.sem(axis=1).values
             ax.plot(sign * towers, mean, color=color, ls=line_style, lw=1.5, label=mode + suffix)
             ax.fill_between(sign * towers, mean - sem, mean + sem, color=color, alpha=0.2, linewidth=0)
-            if measure == "accuracy":
+            if measure == "spikes":
                 top[mode] = pd.Series(mean + sem, index=subject_values.index)
-    p_fdr = get_past_vs_future_stats(decoding_df, "accuracy", test_set, min_offset).p_fdr.drop("mean").astype(float)
+    p_fdr = get_past_vs_future_stats(decoding_df, "spikes", metric, test_set, min_offset).p_fdr.drop("mean")
+    p_fdr = p_fdr.astype(float)
     y_top = np.maximum(top["past"], top["future"]).reindex(p_fdr.index).values
     towers = p_fdr.index.values.astype(float) / 2
     for sign in [-1, 1]:
         _star_points(ax, sign * towers, y_top, p_fdr.values)
     ax.set_xlabel("towers in past / future")
-    ax.set_ylabel("decoding accuracy")
-    ax.legend(fontsize=7, frameon=False)
+    ax.set_ylabel({"accuracy": "decoding accuracy", "probability": "decoding p(true place)"}[metric])
+    ax.legend(fontsize=7, frameon=False, loc="lower center")
     return ax
 
 
 def plot_past_minus_future(
-    decoding_df, measure="gain", test_set="junction", min_offset=2, previous_place=True, color="k", ax=None
+    decoding_df,
+    measure="gain",
+    metric="accuracy",
+    test_set="junction",
+    min_offset=2,
+    previous_place=True,
+    color="k",
+    ax=None,
 ):
     """
-    Past minus future `measure` (mean +- SEM across subjects of the per subject difference) against distance in towers,
+    Past minus future `measure` (decoding measures scored by `metric`, see _get_subject_values; mean +- SEM across
+    subjects of the per subject difference) against distance in towers,
     with stars where get_past_vs_future_stats finds a difference (paired t-test, BH-FDR corrected across offsets).
     `previous_place` sets the baseline state of the behavioural measures (match the decoding run).
     """
-    values = _get_subject_values(decoding_df, measure, test_set, "offset", min_offset, previous_place)[0]
+    values = _get_subject_values(decoding_df, measure, metric, test_set, "offset", min_offset, previous_place)[0]
     difference = (values.xs("past", level="mode") - values.xs("future", level="mode")).unstack("subject_ID")
-    p_fdr = get_past_vs_future_stats(decoding_df, measure, test_set, min_offset, previous_place).p_fdr.drop("mean")
+    p_fdr = get_past_vs_future_stats(decoding_df, measure, metric, test_set, min_offset, previous_place).p_fdr
+    p_fdr = p_fdr.drop("mean")
     towers = difference.index.values / 2
     mean, sem = difference.mean(axis=1).values, difference.sem(axis=1).values
     if ax is None:
@@ -529,10 +559,11 @@ def plot_past_minus_future(
     _star_points(ax, towers, mean + sem, np.where(mean >= 0, p_values, 1), color=color)
     _star_points(ax, towers, mean - sem, np.where(mean < 0, p_values, 1), color=color, above=False)
     ax.set_xlabel("towers from current place")
+    metric_label = {"accuracy": "accuracy", "probability": "p(true place)"}[metric]
     y_labels = {
-        "gain": "past - future\ndecoding gain",
-        "accuracy": "past - future\naccuracy (with spikes)",
-        "baseline_accuracy": "past - future\naccuracy (baseline only)",
+        "gain": f"past - future gain\n({metric_label})",
+        "spikes": f"past - future, with spikes\n({metric_label})",
+        "baseline": f"past - future, baseline\n({metric_label})",
         "entropy": "past - future\nlabel entropy (bits)",
         "predictability": "past - future\nbehavioural predictability",
     }
