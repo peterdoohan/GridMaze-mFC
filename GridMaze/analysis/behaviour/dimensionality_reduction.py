@@ -2,7 +2,9 @@
 
 # %% Imports
 import json
+import zlib
 from cv2 import norm
+import networkx as nx
 import numpy as np
 import pandas as pd
 from matplotlib import pyplot as plt
@@ -15,6 +17,7 @@ from GridMaze.analysis.core import filter as filt
 
 from GridMaze.analysis.place_direction.dimensionality_reduction import get_nmf_df, get_pca_df
 from GridMaze.analysis.behaviour import synthetic_behaviour as sb
+from GridMaze.analysis.navigation_strategies import habits as sh
 
 # %% Global Variables
 
@@ -216,3 +219,103 @@ def get_session_get_behavioural_sequences_fr(
         columns=pd.MultiIndex.from_tuples(place_direction2idx.keys()),
     )
     return behaviour_df.sort_index(axis=1)
+
+
+# %% Real and synthetic trials cut the same way
+
+
+def get_session_harmonised_sequences(
+    session,
+    policies=("optimal", "vector", "forward_diffusion", "random_diffusion", "habit"),
+    window=28,
+    seed=0,
+    subject_decisions_df=None,
+    max_node_steps=10_000,
+):
+    """
+    Place-directions visited per trial (counts) for true behaviour and synthetic policies, all cut the same way: the
+    last `window` place-directions before the goal node, starting on a node and without the action at the goal.
+    Trials are kept if they end at the goal and pass at least one node before it. Synthetic trials are walks from the
+    first node of the real trial to its goal (sb.walk_to_goal), one per real trial, so every behaviour has the same
+    rows; a walk that does not reach the goal within max_node_steps contributes its first `window` place-directions.
+    "habit" uses the habit values of navigation_strategies/habits.py: P(action | previous node, node) (and
+    P(action | node) for the first step) from the subject's other sessions on this maze.
+    seed: walks depend only on (seed, session, policy), not on the order sessions are processed in.
+    Returns df [(behaviour, trial, reached_goal) x place-directions]
+    """
+    simple_maze = session.simple_maze()
+    place_directions = sorted(mr.get_maze_place_direction_pairs(simple_maze))
+    place_direction2idx = {_pd: i for i, _pd in enumerate(place_directions)}
+    # real trials: first node, goal and the place-directions in the window before the goal
+    trajectories_df = session.trajectory_decisions_df
+    trajectories_df = trajectories_df[(trajectories_df.trial_phase == "navigation")]
+    trajectories_df = trajectories_df[trajectories_df.maze_position.notnull() & trajectories_df.action.notnull()]
+    trials = []  # (trial, first node, goal, place-directions in window)
+    for trial, trial_df in trajectories_df.groupby("trial", sort=True):
+        trial_df = trial_df.sort_values("time")
+        goal = trial_df.goal.iloc[0]
+        nodes = [p for p in trial_df.maze_position if "-" not in p]
+        if trial_df.steps_to_goal.iloc[-1] != 0 or trial_df.maze_position.iloc[-1] != goal:
+            continue  # did not end at the goal
+        if len(nodes) == 0 or nodes[0] == goal:
+            continue
+        window_df = trial_df[trial_df.steps_to_goal.between(1, window)]
+        if "-" in window_df.maze_position.iloc[0]:  # start on a node
+            window_df = window_df.iloc[1:]
+        if len(window_df) > 0:
+            trials.append((trial, nodes[0], goal, list(zip(window_df.maze_position, window_df.action))))
+    # synthetic trials: walks from the same first node to the same goal
+    node_exits = sb.get_node_exits(simple_maze)
+    coord2label = nx.get_node_attributes(simple_maze, "label")
+    node_steps = {
+        coord2label[a]: {coord2label[b]: n for b, n in steps.items()}
+        for a, steps in nx.all_pairs_shortest_path_length(simple_maze)
+    }
+    positions = {
+        **{coord2label[n]: p for n, p in nx.get_node_attributes(simple_maze, "position").items()},
+        **{simple_maze.edges[e]["label"]: simple_maze.edges[e]["position"] for e in simple_maze.edges},
+    }
+    habit_values = None
+    if "habit" in policies:
+        if subject_decisions_df is None:
+            subject_decisions_df = sh.get_subject_decisions_df(session.subject_ID)
+        # first step: action counts per node in the other sessions (as sh.get_habit_values_no_history, which fails
+        # when a node's exit was never taken; walk_to_goal normalises the counts)
+        other_sessions_df = subject_decisions_df[
+            (subject_decisions_df.maze_name == session.maze_name) & (subject_decisions_df.session_name != session.name)
+        ]
+        values = sh.get_habit_values_df(session, subject_decisions_df, n_history=1).habit_value
+        habit_values = ({}, {})
+        for (node, action), count in other_sessions_df.groupby(["maze_position", "action"]).size().items():
+            habit_values[0].setdefault(node, {})[action] = count
+        for (previous_node, node, action), p in values.items():
+            habit_values[1].setdefault((previous_node, node), {})[action] = p
+    index, sequences = [], []
+    for trial, _, _, visited in trials:
+        index.append(("true_behaviour", trial, True))
+        sequences.append(visited)
+    for policy in policies:
+        rng = np.random.default_rng([seed, zlib.crc32(f"{session.name}_{policy}".encode())])
+        for trial, first_node, goal, _ in trials:
+            visited, reached_goal = sb.walk_to_goal(
+                first_node,
+                goal,
+                policy,
+                node_exits,
+                rng,
+                node_steps_to_goal={node: steps[goal] for node, steps in node_steps.items()},
+                positions=positions,
+                habit_values=habit_values,
+                max_node_steps=max_node_steps,
+            )
+            index.append((policy, trial, reached_goal))
+            sequences.append(visited[-window:] if reached_goal else visited[:window])
+    counts = np.zeros((len(sequences), len(place_directions)), dtype=int)
+    for i, visited in enumerate(sequences):
+        for place_direction in visited:
+            counts[i, place_direction2idx[place_direction]] += 1
+    return pd.DataFrame(
+        counts,
+        index=pd.MultiIndex.from_tuples(index, names=["behaviour", "trial", "reached_goal"]),
+        columns=pd.MultiIndex.from_tuples(place_directions, names=["maze_position", "direction"]),
+    )

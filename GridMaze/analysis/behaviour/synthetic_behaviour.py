@@ -333,3 +333,79 @@ def get_path_distances_to_goal(trajectory_decisions_df, extended_simple_maze, sk
         axis=1,
     )
     return distances
+
+
+# %% Node-to-node walks that run to the goal (synthetic trials cut like real trials, see
+# behaviour/dimensionality_reduction.get_session_harmonised_sequences)
+
+
+def get_node_exits(simple_maze):
+    """Returns {node: {action: (next node, edge between them)}} with node and edge labels."""
+    node_labels = nx.get_node_attributes(simple_maze, "label")
+    node_exits = {}
+    for node in simple_maze.nodes:
+        node_exits[node_labels[node]] = {}
+        for neighbour in simple_maze.neighbors(node):
+            dx, dy = neighbour[0] - node[0], neighbour[1] - node[1]
+            action = {(1, 0): "E", (-1, 0): "W", (0, 1): "N", (0, -1): "S"}[(dx, dy)]
+            edge = simple_maze.edges[node, neighbour]["label"]
+            node_exits[node_labels[node]][action] = (node_labels[neighbour], edge)
+    return node_exits
+
+
+def walk_to_goal(
+    start,
+    goal,
+    policy,
+    node_exits,
+    rng,
+    node_steps_to_goal=None,
+    positions=None,
+    habit_values=None,
+    max_node_steps=10_000,
+):
+    """
+    Walk from the start node until the goal node is reached (or max_node_steps), choosing an exit at every node:
+        "random_diffusion":  any exit
+        "forward_diffusion": any exit that does not turn back (unless at a dead end)
+        "vector":            the non-backtracking exit best aligned with the direction to the goal (cosine evaluated
+                             from the edge the exit leads onto, as vector() above)
+        "optimal":           an exit on a shortest path to the goal
+        "habit":             exit drawn from habit values P(action | previous node, node), goal-agnostic
+    node_steps_to_goal: {node: shortest number of nodes to this goal}, needed for "optimal".
+    positions: {node or edge label: (x, y)}, needed for "vector".
+    habit_values: ({node: {action: p}} for the first step, {(previous node, node): {action: p}} after), needed for
+    "habit". States never seen fall back to the first-step values, then to any exit.
+    Returns place-directions visited [(node, action), (edge, action), ...] excluding the goal node, and whether the
+    goal was reached.
+    """
+    action_angle = {"N": 0, "E": np.pi / 2, "S": np.pi, "W": 3 * np.pi / 2}  # clockwise from north
+    place_directions, previous, node = [], None, start
+    for _ in range(max_node_steps):
+        if node == goal:
+            break
+        exits = node_exits[node]
+        actions = list(exits)
+        if policy in ["forward_diffusion", "vector"] and len(actions) > 1:  # no backtracking
+            actions = [a for a in actions if exits[a][0] != previous]
+        weights = np.ones(len(actions))
+        if policy == "optimal":
+            steps = np.array([node_steps_to_goal[exits[a][0]] for a in actions])
+            weights = (steps == steps.min()).astype(float)
+        elif policy == "vector":
+            edge_positions = np.array([positions[exits[a][1]] for a in actions])
+            goal_angles = np.arctan2(*(np.array(positions[goal]) - edge_positions).T)  # from north
+            cosines = np.cos(goal_angles - np.array([action_angle[a] for a in actions]))
+            weights = np.isclose(cosines, cosines.max()).astype(float)
+        elif policy == "habit":
+            first_step_values, values = habit_values
+            weights = np.array([values.get((previous, node), {}).get(a, 0) for a in actions], dtype=float)
+            if weights.sum() == 0:
+                weights = np.array([first_step_values.get(node, {}).get(a, 0) for a in actions], dtype=float)
+            if weights.sum() == 0:
+                weights = np.ones(len(actions))
+        action = actions[rng.choice(len(actions), p=weights / weights.sum())]
+        next_node, edge = exits[action]
+        place_directions += [(node, action), (edge, action)]
+        previous, node = node, next_node
+    return place_directions, node == goal
