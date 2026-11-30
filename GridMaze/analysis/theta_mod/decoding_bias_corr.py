@@ -160,7 +160,7 @@ def plot_null_corr(
     null_dfs,
     maze_names=("maze_1", "maze_2"),
     n_bins=40,
-    null_colors=("k", "grey"),
+    null_colors=("k", "C0"),
     color="indigo",
     print_stats=True,
     ax=None,
@@ -188,7 +188,8 @@ def plot_null_corr(
     ax.spines[["top", "right"]].set_visible(False)
     for (shift_mode, means), null_color in zip(null_means.items(), null_colors):
         counts, _ = np.histogram(means, bins=edges)
-        ax.fill_between(centers, counts, color=null_color, alpha=0.5, linewidth=0, label=f"{shift_mode} shift")
+        ax.fill_between(centers, counts, color=null_color, alpha=0.3, linewidth=0)
+        ax.plot(centers, counts, color=null_color, lw=1, label=f"{shift_mode} shift")
     ax.axvline(real_mean, color=color, lw=2, label=f"real={real_mean:.3f}±{real_sem:.3f}")
     ax.set_xlabel("correlation\n(place ↔ distance, signed)")
     ax.set_ylabel("# shifts")
