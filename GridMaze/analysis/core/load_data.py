@@ -124,6 +124,8 @@ def _analysis_data(filepath):
         data = _load_multiindex_parquet(filepath)
     elif analysis_data_structure == "frames.thetaSpikeCounts.parquet":
         data = _load_multiindex_parquet(filepath)
+    elif analysis_data_structure == "frames.thetaPhaseOccupancy.parquet":
+        data = _load_multiindex_parquet(filepath)
     elif analysis_data_structure == "frames.4HzSpikeCounts.parquet":
         data = _load_multiindex_parquet(filepath)
     elif analysis_data_structure == "clusters.thetaModulationMetrics.parquet":

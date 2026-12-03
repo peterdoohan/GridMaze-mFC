@@ -39,6 +39,7 @@ MAZE_ANALYSIS_DATA_STRUCTURE2FILENAME = {
     "cluster_egocentric_action_tuning_metrics": "clusters.egocentricActionTuningMetrics.parquet",
     "cluster_movement_metrics": "clusters.movementMetrics.parquet",
     "navigation_theta_spike_counts_df": "frames.thetaSpikeCounts.parquet",
+    "navigation_theta_phase_occupancy_df": "frames.thetaPhaseOccupancy.parquet",
     "cluster_theta_modulation_metrics": "clusters.thetaModulationMetrics.parquet",
 }
 

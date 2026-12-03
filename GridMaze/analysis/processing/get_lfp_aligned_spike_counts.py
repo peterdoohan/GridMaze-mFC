@@ -18,7 +18,7 @@ from GridMaze.analysis.lfp import lfp_utils as lu
 # %% Global Variables
 FS_LFP = 1500
 
-THETA_RANGE = (7, 10)
+THETA_RANGE = (7, 11)
 
 FRAME_RATE = 60  # Hz
 # %% Functions
@@ -135,6 +135,65 @@ def count_spikes_per_phase_bin(
             cumsum_spike_counts = np.searchsorted(spike_times_in_bin, start_frame_times)
             aligned_spike_counts[i, bin_idx, :] = np.diff(cumsum_spike_counts, prepend=cumsum_spike_counts[0])
     return aligned_spike_counts
+
+
+# %% lfp phase occupancy aligned to video frames
+
+
+def get_navigation_theta_phase_occupancy_df(processed_data_path, analysis_data_path, n_bins=12):
+    """
+    Time spent in each theta phase bin during each video frame, using the same frame windows and phase bins as
+    get_navigation_theta_spike_counts_df, so theta spike counts / occupancy gives phase-resolved firing rates.
+    Also saves the mean time of each phase bin's lfp samples relative to the frame time (time_offset), so analyses
+    can correct for different phase bins being sampled at slightly different times.
+    Returns df [n_frames x (occupancy | time_offset, theta_phase_bin)] with frame times in the index (s).
+    """
+    try:
+        lfp_signal = get_LFP(processed_data_path)
+        lfp_times = load_data.load(processed_data_path / "lfp.times.npy").reshape(-1)
+        trajectories_df = load_data.load(processed_data_path / "frames.trajectories.htsv")
+    except FileNotFoundError:
+        print(
+            f"Missing prerequist processed data to generate navigation_theta_phase_occupancy_df for {processed_data_path}"
+        )
+        return None
+    frame_times = trajectories_df.time.to_numpy()
+    # bin theta phase of each lfp sample
+    lfp_phase = get_lfp_phase(lfp_signal, freq_range=THETA_RANGE, N=4)
+    lfp_times = lfp_times[: len(lfp_phase)]  # a few sessions have one more time stamp than lfp samples
+    bin_edges, lfp_phase_bins = bin_lfp_phase(lfp_phase, n_bins=n_bins)
+    occupancy, time_offset = get_phase_occupancy_per_frame(lfp_times, lfp_phase_bins, frame_times, n_bins)
+    phase_bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
+    return pd.DataFrame(
+        data=np.concatenate([occupancy, time_offset], axis=1),
+        index=frame_times,
+        columns=pd.MultiIndex.from_product(
+            [["occupancy", "time_offset"], phase_bin_centers], names=["", "theta_phase_bin"]
+        ),
+    )
+
+
+def get_phase_occupancy_per_frame(lfp_times, lfp_phase_bins, frame_times, n_bins=12):
+    """
+    Time (s) spent in each lfp phase bin within each video frame, and the mean time of those lfp samples relative to
+    the frame time (s, NaN where occupancy is 0). Frame windows match count_spikes_per_phase_bin exactly: frame i
+    covers [start_frame_times[i-1], start_frame_times[i]), and frame 0 is empty.
+    Returns occupancy, time_offset, each [n_frames, n_bins].
+    """
+    start_frame_times = frame_times - 1 / (2 * FRAME_RATE)
+    # assign each lfp sample to the frame window it falls in (drop samples before/after first/last window)
+    frame_idx = np.searchsorted(start_frame_times, lfp_times, side="right")
+    in_frame = (frame_idx > 0) & (frame_idx < len(frame_times))
+    frame_idx, phase_bins = frame_idx[in_frame], lfp_phase_bins[in_frame]
+    sample_offset = lfp_times[in_frame] - frame_times[frame_idx]
+    # sum sample durations and sample offsets per frame x phase bin
+    flat_idx = frame_idx * n_bins + phase_bins
+    n_samples = np.bincount(flat_idx, minlength=len(frame_times) * n_bins).reshape(-1, n_bins)
+    sum_offset = np.bincount(flat_idx, weights=sample_offset, minlength=len(frame_times) * n_bins).reshape(-1, n_bins)
+    occupancy = n_samples / FS_LFP
+    with np.errstate(invalid="ignore", divide="ignore"):
+        time_offset = sum_offset / n_samples
+    return occupancy, time_offset
 
 
 # %% LFP wrangling functions

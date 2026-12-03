@@ -20,7 +20,10 @@ from GridMaze.analysis.processing.get_distance_tuning_metrics_df import get_dist
 from GridMaze.analysis.processing.get_place_direction_metrics_df import get_place_direcion_tuning_metrics_df
 from GridMaze.analysis.processing.get_action_tuning_metrics_df import get_egocentric_action_tuning_metrics_df
 from GridMaze.analysis.processing.get_movement_metrics_df import get_movement_metrics_df
-from GridMaze.analysis.processing.get_lfp_aligned_spike_counts import get_navigation_theta_spike_counts_df
+from GridMaze.analysis.processing.get_lfp_aligned_spike_counts import (
+    get_navigation_theta_spike_counts_df,
+    get_navigation_theta_phase_occupancy_df,
+)
 from GridMaze.analysis.processing.get_theta_mod_metrics_df import get_theta_mod_metrics_df
 
 # %% Global variables
@@ -81,6 +84,11 @@ ANALYSIS_DATA_STRUCTURES_DF = pd.DataFrame(
         {
             "filename": "frames.thetaSpikeCounts.parquet",
             "function": get_navigation_theta_spike_counts_df,
+            "session_types": ["maze"],
+        },
+        {
+            "filename": "frames.thetaPhaseOccupancy.parquet",
+            "function": get_navigation_theta_phase_occupancy_df,
             "session_types": ["maze"],
         },
         {
