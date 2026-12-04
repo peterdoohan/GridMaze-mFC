@@ -921,8 +921,8 @@ def plot_decision_axis(
 def plot_fit_example(fit_points_df, subject_shift_df, n_bins=7, ax=None):
     """
     Panel C: how tau is fit at one theta phase, for the ahead and behind example phases, from one subject's held-out
-    points (get_fit_points_df, sessions pooled): occupancy-weighted means +- SEM of Y / W in n_bins quantile bins of
-    X / W, and a line through 0 with slope = that subject's fitted shift (subject_shift_df, decoder sign flipped back so
+    points (get_fit_points_df, sessions pooled): occupancy-weighted means +- SEM of X / W and Y / W in n_bins quantile
+    bins of X / W, and a line through 0 with slope = that subject's fitted shift (subject_shift_df, decoder sign flipped back so
     that + = ahead = positive slope). Both axes divided by the 99th percentile of |X / W| (slopes unchanged).
     """
     if ax is None:
@@ -946,11 +946,12 @@ def plot_fit_example(fit_points_df, subject_shift_df, n_bins=7, ax=None):
         for j in range(n_bins):
             bin_df = p[bin_idx == j]
             w = bin_df.w / bin_df.w.sum()
-            mean_y = (w * bin_df.y).sum()
-            means.append([(w * bin_df.x).sum(), mean_y, np.sqrt((w * (bin_df.y - mean_y) ** 2).sum() / len(bin_df))])
-        means = np.array(means)
-        ax.errorbar(means[:, 0], means[:, 1], yerr=means[:, 2], fmt="o", color=example["marker_color"], ms=2.5,
-                    elinewidth=0.8, capsize=0, zorder=5)
+            mean_x, mean_y = (w * bin_df.x).sum(), (w * bin_df.y).sum()
+            means.append([mean_x, mean_y, np.sqrt((w * (bin_df.y - mean_y) ** 2).sum() / len(bin_df)),
+                          np.sqrt((w * (bin_df.x - mean_x) ** 2).sum() / len(bin_df))])
+        means = np.array(means)  # [n_bins, (x, y, y SEM, x SEM)]
+        ax.errorbar(means[:, 0], means[:, 1], yerr=means[:, 2], xerr=means[:, 3], fmt="o",
+                    color=example["marker_color"], ms=2.5, elinewidth=0.8, capsize=0, zorder=5)
         slope = -subject_tau.iloc[np.argmin(np.abs(subject_tau.index - example["phase"]))] / 1e3  # s, + = ahead
         ax.plot(x_line, slope * x_line, color=example["line_color"], lw=1.3, zorder=4)
         ax.annotate(f"{name} ({example['label']})", (x_line[-1], slope * x_line[-1]), xytext=(0, 3 if slope > 0 else -3),
