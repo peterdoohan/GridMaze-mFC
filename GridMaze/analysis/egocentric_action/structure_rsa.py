@@ -27,6 +27,7 @@ import json
 import numpy as np
 import pandas as pd
 import networkx as nx
+import matplotlib.pyplot as plt
 from joblib import Parallel, delayed
 from scipy import stats
 
@@ -535,6 +536,209 @@ def get_rsa_df(
     return pd.DataFrame(rows)
 
 
+
+def get_unique_contribution_df(
+    similarity_df,
+    groups={
+        "radial": ["radial"],
+        "rotation": ["rot_border", "rot_interior", "border_interior"],
+        "dead_end": ["dead_end"],
+    },
+    dead_end_length_scale=1.5,  # towers
+):
+    """
+    Cross-validated unique contribution of each group of terms (get_term_df), leaving one session out within subject.
+    For each held-out session, a model is fitted on the subject's other sessions (get_rsa_df fit) and predicts the
+    held-out pairs at different towers; the held-out session's egocentric intercept is the weighted mean of its own
+    residuals (the same for every model). Loss = weighted squared error summed over held-out pairs and sessions.
+        CPD (%) = 100 x (loss without group - loss full) / loss without group (unique contribution of the group)
+        full_model_gain (%) = 100 x (loss egocentric only - loss full) / loss egocentric only
+    Returns df [n_subjects x n_groups rows, (subject_ID, group, CPD, full_model_gain)]
+    """
+    descriptor_df = get_descriptor_df(similarity_df, dead_end_length_scale=dead_end_length_scale)
+    term_df = get_term_df(similarity_df, descriptor_df)
+    pair_df = similarity_df[~similarity_df.diagonal]
+    all_terms = [t for g in groups.values() for t in g]
+    models = {"full": all_terms, "egocentric": [], **{g: [t for t in all_terms if t not in groups[g]] for g in groups}}
+    rows = []
+    for subject_ID, subject_df in pair_df.groupby("subject_ID"):
+        session = subject_df.session.to_numpy()
+        similarity, weight = subject_df.similarity.to_numpy(), subject_df.weight.to_numpy()
+        loss = {model: 0.0 for model in models}
+        for held_out in np.unique(session):
+            train, test = session != held_out, session == held_out
+            for model, terms in models.items():
+                X = term_df.loc[subject_df.index, terms].to_numpy()
+                coefficients, _ = _fit_wls(X[train], similarity[train], weight[train], session[train])
+                residual = similarity[test] - X[test] @ coefficients
+                intercept = np.average(residual, weights=weight[test])
+                loss[model] += np.sum(weight[test] * (residual - intercept) ** 2)
+        for group in groups:
+            rows.append(
+                {
+                    "subject_ID": subject_ID,
+                    "group": group,
+                    "CPD": 100 * (loss[group] - loss["full"]) / loss[group],
+                    "full_model_gain": 100 * (loss["egocentric"] - loss["full"]) / loss["egocentric"],
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+
+def get_noise_ceiling_df(
+    similarity_df,
+    groups={
+        "radial": ["radial"],
+        "rotation": ["rot_border", "rot_interior", "border_interior"],
+        "dead_end": ["dead_end"],
+    },
+    dead_end_length_scale=1.5,  # towers
+):
+    """
+    Shares of the noise ceiling, out of session: how much of each place's reliable left - right power (the split-half
+    diagonal S_pp) is the shared egocentric pattern, each structural group, or place-specific. For each held-out
+    session, the full model is fitted on the subject's other sessions; the held-out session's egocentric intercept A_s
+    is the weighted mean of its own off-diagonal residuals (the diagonal is never used in fitting). Under the model,
+    S_pp = A_s + sum over groups of (terms at (p, p)) x coefficients + place-specific remainder. Shares are weighted
+    sums over the subject's diagonal places (weights 1 / v_p^2) divided by the weighted sum of S_pp:
+        egocentric = A_s / S_pp, group = its predicted power / S_pp, place_specific = 1 - the others
+    Returns df [n_subjects x (2 + n_groups) rows, (subject_ID, component, share (%), noise_ceiling (weighted mean
+    S_pp), n_places)]
+    """
+    descriptor_df = get_descriptor_df(similarity_df, dead_end_length_scale=dead_end_length_scale)
+    all_terms = [t for g in groups.values() for t in g]
+    term_df = get_term_df(similarity_df, descriptor_df)[all_terms]
+    rows = []
+    for subject_ID, subject_df in similarity_df.groupby("subject_ID"):
+        is_diagonal = subject_df.diagonal.to_numpy()
+        session = subject_df.session.to_numpy()
+        X, similarity = term_df.loc[subject_df.index].to_numpy(), subject_df.similarity.to_numpy()
+        weight = subject_df.weight.to_numpy()
+        power = {c: 0.0 for c in ["noise_ceiling", "egocentric", *groups]}
+        for held_out in np.unique(session[is_diagonal]):
+            train = ~is_diagonal & (session != held_out)
+            test_pairs, test_places = ~is_diagonal & (session == held_out), is_diagonal & (session == held_out)
+            coefficients, _ = _fit_wls(X[train], similarity[train], weight[train], session[train])
+            A = np.average(similarity[test_pairs] - X[test_pairs] @ coefficients, weights=weight[test_pairs])
+            w = weight[test_places]
+            power["noise_ceiling"] += np.sum(w * similarity[test_places])
+            power["egocentric"] += A * np.sum(w)
+            for group, terms in groups.items():
+                columns = [all_terms.index(t) for t in terms]
+                power[group] += np.sum(w * (X[test_places][:, columns] @ coefficients[columns]))
+        shares = {c: 100 * power[c] / power["noise_ceiling"] for c in ["egocentric", *groups]}
+        shares["place_specific"] = 100 - sum(shares.values())
+        for component, share in shares.items():
+            rows.append(
+                {
+                    "subject_ID": subject_ID,
+                    "component": component,
+                    "share": share,
+                    "noise_ceiling": np.average(similarity[is_diagonal], weights=weight[is_diagonal]),
+                    "n_places": is_diagonal.sum(),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def get_null_df(
+    days_on_maze="late",
+    max_steps_to_goal=30,  # future steps (towers and bridges, navigation_df units)
+    goal_terms=False,
+    n_permutations=1000,
+    window=(-1, 0),  # s from tower entry
+    features=["radial", "rot_border", "rot_interior", "dead_end"],
+    border_interior=True,
+    dead_end_length_scale=1.5,  # towers
+    seed=0,
+    save=False,
+    verbose=True,
+):
+    """
+    Mantel permutation null of the similarity regression (get_rsa_df), on the contrasts from get_contrast_df
+    (days_on_maze, max_steps_to_goal, other settings at their defaults). In each session, the exit-feature descriptors
+    are permuted across places at towers with the same exits (tower_degree), so the feature distributions and the
+    pairs are kept and only the link between a place's pattern and its structural meaning is broken (goal descriptors
+    are not permuted). Every subject is refitted on each permutation. The cache is named by days_on_maze,
+    max_steps_to_goal, goal_terms and n_permutations only: delete it if any other setting or default changes.
+    Returns df [n_permutations x n_subjects rows, (permutation, subject_ID, egocentric, one column per term)]
+    """
+    save_path = RESULTS_DIR / (
+        f"null_days_on_maze-{days_on_maze}_max_steps_to_goal-{max_steps_to_goal}_goal_terms-{goal_terms}"
+        f"_n_permutations-{n_permutations}.parquet"
+    )
+    if save_path.exists() and not save:
+        if verbose:
+            print(f"Loading cached results from {save_path}")
+        return pd.read_parquet(save_path)
+
+    contrast_df = get_contrast_df(days_on_maze=days_on_maze, max_steps_to_goal=max_steps_to_goal, verbose=False)
+    similarity_df = get_similarity_df(contrast_df, window)
+    pair_df = similarity_df[~similarity_df.diagonal]
+    descriptor_df = get_descriptor_df(similarity_df, goal_terms, dead_end_length_scale)
+    strata = descriptor_df.groupby(["session", "tower_degree"]).indices.values()
+    feature_columns = list(get_exit_features_df(mr.get_simple_maze("maze_1")).columns)
+    rng = np.random.default_rng(seed)
+    rows = []
+    for permutation in range(n_permutations):
+        if verbose and permutation % 100 == 0:
+            print(f"Permutation {permutation}/{n_permutations}")
+        # permute exit-feature descriptors across places within session x tower degree
+        order = np.arange(len(descriptor_df))
+        for index in strata:
+            order[index] = rng.permutation(index)
+        permuted_df = descriptor_df.copy()
+        permuted_df[feature_columns] = descriptor_df[feature_columns].to_numpy()[order]
+        term_df = get_term_df(pair_df, permuted_df, features, border_interior, goal_terms)
+        for subject_ID, subject_df in pair_df.groupby("subject_ID"):
+            coefficients, intercepts = _fit_wls(
+                term_df.loc[subject_df.index].to_numpy(),
+                subject_df.similarity.to_numpy(),
+                subject_df.weight.to_numpy(),
+                subject_df.session.to_numpy(),
+            )
+            rows.append(
+                {
+                    "permutation": permutation,
+                    "subject_ID": subject_ID,
+                    "egocentric": intercepts.mean(),
+                    **dict(zip(term_df.columns, coefficients)),
+                }
+            )
+    null_df = pd.DataFrame(rows)
+    if save:
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        null_df.to_parquet(save_path)
+        if verbose:
+            print(f"Saved results to {save_path}")
+    return null_df
+
+
+
+def get_timecourse_df(
+    contrast_df,
+    features=["radial", "rot_border", "rot_interior", "dead_end", "east", "north"],  # compass included as control
+    border_interior=True,
+    dead_end_length_scale=1.5,  # towers
+):
+    """
+    Similarity regression (get_rsa_df) refitted in each time bin of the contrasts (window = the bin), from -2 to +1 s
+    around tower entry.
+    Returns df [n_time_bins x n_subjects rows, (time (bin centre, s), get_rsa_df columns)]
+    """
+    time_bins = np.sort(contrast_df.time.unique())
+    half_bin = np.diff(time_bins).min() / 2
+    timecourse_dfs = []
+    for time in time_bins:
+        similarity_df = get_similarity_df(contrast_df, window=(time - half_bin, time + half_bin))
+        rsa_df = get_rsa_df(
+            similarity_df, features, border_interior, dead_end_length_scale=dead_end_length_scale, print_VIF=False
+        )
+        timecourse_dfs.append(rsa_df.assign(time=time))
+    return pd.concat(timecourse_dfs, ignore_index=True)
+
+
 # %% Stats
 
 
@@ -559,6 +763,235 @@ def print_rsa_stats(rsa_df):
         print(f"border-interior rotation correlation: {rho_of_means:.2f} from mean coefficients; ", end="")
         print(f"per subject {rho.mean():.2f} ± {stats.sem(rho, nan_policy='omit'):.2f} ", end="")
         print(f"({rho.notna().sum()}/{n} subjects with both powers > 0)")
+
+
+
+def print_unique_contribution_stats(unique_contribution_df):
+    """
+    Across subjects: held-out gain of the full model over the egocentric-only model, and each group's unique
+    contribution (CPD, get_unique_contribution_df), mean ± SEM, one-sample t-test against 0 (n = subjects) and number
+    of subjects > 0.
+    """
+    gain = unique_contribution_df.groupby("subject_ID").full_model_gain.first()
+    n = len(gain)
+    t = stats.ttest_1samp(gain, 0)
+    print(f"held-out loss reduction, full vs egocentric only: {gain.mean():.2f} ± {stats.sem(gain):.2f} %, ", end="")
+    print(f"t({n - 1}) = {t.statistic:.2f}, p = {t.pvalue:.4f}, {(gain > 0).sum()}/{n} subjects positive")
+    print(f"unique contribution, CPD (% of held-out loss), mean ± SEM, n = {n} subjects:")
+    for group, group_df in unique_contribution_df.groupby("group", sort=False):
+        values = group_df.CPD
+        t = stats.ttest_1samp(values, 0)
+        print(f"    {group}: {values.mean():.2f} ± {stats.sem(values):.2f} %, ", end="")
+        print(f"t({n - 1}) = {t.statistic:.2f}, p = {t.pvalue:.4f}, {(values > 0).sum()}/{n} subjects positive")
+
+
+
+def print_noise_ceiling_stats(noise_ceiling_df):
+    """Across subjects: noise ceiling (weighted mean S_pp) and each component's share of it (get_noise_ceiling_df)."""
+    ceiling = noise_ceiling_df.groupby("subject_ID").noise_ceiling.first()
+    n = len(ceiling)
+    print(f"noise ceiling (split-half S_pp): {ceiling.mean():.3f} ± {stats.sem(ceiling):.3f}, ", end="")
+    print(f"mean ± SEM, n = {n} subjects")
+    print("share of the noise ceiling (%), out of session:")
+    for component, component_df in noise_ceiling_df.groupby("component", sort=False):
+        values = component_df.share
+        print(f"    {component}: {values.mean():.1f} ± {stats.sem(values):.1f}, {(values > 0).sum()}/{n} subjects > 0")
+
+
+def print_null_stats(rsa_df, null_df):
+    """
+    Observed across-subject mean of each coefficient (get_rsa_df) against the Mantel null of the across-subject mean
+    (get_null_df, averaged across subjects per permutation, as place_direction.structure_rsa._get_null_stats):
+    one-sided p = fraction of null values >= observed, z = (observed - null mean) / null SD, null 95% range.
+    """
+    terms = [c for c in null_df.columns if c not in ["permutation", "subject_ID", "egocentric"]]
+    null_mean = null_df.groupby("permutation")[terms].mean()
+    print(f"Mantel null, {len(null_mean)} permutations, across-subject mean coefficient:")
+    for term in terms:
+        observed, null = rsa_df[term].mean(), null_mean[term]
+        p = np.mean(null >= observed)
+        z = (observed - null.mean()) / null.std()
+        print(f"    {term}: observed {observed:+.4f}, null {null.mean():+.4f} ", end="")
+        print(f"[{null.quantile(0.025):+.4f}, {null.quantile(0.975):+.4f}], z = {z:.2f}, p = {p:.3f}")
+
+
+
+# %% Plotting
+
+
+def plot_coefficients(
+    rsa_df,
+    null_df=None,
+    labels={
+        "radial": "radial",
+        "rot_border": "rot.\nborder",
+        "rot_interior": "rot.\ninterior",
+        "dead_end": "dead\nend",
+        "border_interior": "border\nx int.",
+    },
+    color="darkviolet",
+    ax=None,
+):
+    """
+    Similarity regression coefficients (get_rsa_df): one grey dot per subject, mean ± SEM across subjects, and the 95%
+    range of the Mantel null of the across-subject mean (get_null_df) as a pale grey bar.
+    """
+    if ax is None:
+        f, ax = plt.subplots(1, 1, figsize=(2.2, 1.8))
+    terms = list(labels)
+    x = np.arange(len(terms))
+    if null_df is not None:
+        null_mean = null_df.groupby("permutation")[terms].mean()
+        low, high = null_mean.quantile(0.025), null_mean.quantile(0.975)
+        ax.bar(x, high - low, bottom=low, width=0.6, color="0.88", lw=0, zorder=0)
+    jitter = np.random.default_rng(0).uniform(-0.12, 0.12, len(rsa_df))
+    for i, term in enumerate(terms):
+        ax.scatter(i + jitter, rsa_df[term], color="silver", s=5, lw=0, zorder=1)
+    ax.errorbar(x, rsa_df[terms].mean(), rsa_df[terms].sem(), fmt="o", color=color, ms=3.5, lw=1.5, zorder=2)
+    ax.axhline(0, color="k", lw=0.5)
+    ax.set_xticks(x, labels.values())
+    ax.set_ylabel("similarity coefficient")
+    ax.spines[["top", "right"]].set_visible(False)
+    return ax
+
+
+def plot_noise_ceiling(
+    noise_ceiling_df,
+    components={  # component: (label, colour)
+        "egocentric": ("egocentric", "indigo"),
+        "rotation": ("rotation", "mediumorchid"),
+        "dead_end": ("dead end", "plum"),
+        "radial": ("radial", "thistle"),
+        "place_specific": ("place-specific", "0.88"),
+    },
+    ax=None,
+):
+    """
+    Out-of-session shares of the noise ceiling (get_noise_ceiling_df): one stacked bar of the across-subject mean
+    shares, labelled with mean ± SEM.
+    """
+    if ax is None:
+        f, ax = plt.subplots(1, 1, figsize=(1.4, 1.8))
+    shares = noise_ceiling_df.pivot(index="subject_ID", columns="component", values="share")
+    bottom = 0
+    for component, (label, color) in components.items():
+        mean, sem = shares[component].mean(), shares[component].sem()
+        ax.bar(0, mean, bottom=bottom, width=0.6, color=color, lw=0)
+        ax.text(0.4, bottom + mean / 2, f"{label} {mean:.0f} ± {sem:.0f}%", va="center", fontsize="small")
+        bottom += mean
+    ax.set_xlim(-0.4, 2)
+    ax.set_ylim(0, 100)
+    ax.set_xticks([])
+    ax.set_ylabel("share of noise ceiling (%)")
+    ax.spines[["top", "right", "bottom"]].set_visible(False)
+    return ax
+
+
+def plot_unique_contribution(
+    unique_contribution_df,
+    labels={"radial": "radial", "rotation": "rotation", "dead_end": "dead\nend"},
+    color="0.5",
+    ax=None,
+):
+    """
+    Cross-validated unique contribution (CPD) of each group (get_unique_contribution_df): mean ± SEM bar across
+    subjects, one grey dot per subject.
+    """
+    if ax is None:
+        f, ax = plt.subplots(1, 1, figsize=(1.6, 1.8))
+    CPD = unique_contribution_df.pivot(index="subject_ID", columns="group", values="CPD")[list(labels)]
+    x = np.arange(len(labels))
+    ax.bar(x, CPD.mean(), yerr=CPD.sem(), width=0.6, color=color, lw=0, error_kw={"lw": 1})
+    jitter = np.random.default_rng(0).uniform(-0.12, 0.12, len(CPD))
+    for i, group in enumerate(labels):
+        ax.scatter(i + jitter, CPD[group], color="silver", edgecolor="0.3", s=6, lw=0.3, zorder=2)
+    ax.axhline(0, color="k", lw=0.5)
+    ax.set_xticks(x, labels.values())
+    ax.set_ylabel("held-out CPD (%)")
+    ax.spines[["top", "right"]].set_visible(False)
+    return ax
+
+
+def plot_timecourse(
+    timecourse_df,
+    terms={  # term: (label, colour)
+        "rot_interior": ("rotation interior", "darkviolet"),
+        "rot_border": ("rotation border", "mediumorchid"),
+        "dead_end": ("dead end", "orchid"),
+        "radial": ("radial", "plum"),
+        "east": ("east", "0.45"),
+        "north": ("north", "0.7"),
+    },
+    ax=None,
+):
+    """
+    Similarity regression coefficients over time from tower entry (get_timecourse_df), mean ± SEM across subjects;
+    structural terms in purples, compass control in greys.
+    """
+    if ax is None:
+        f, ax = plt.subplots(1, 1, figsize=(2.2, 1.8))
+    for term, (label, color) in terms.items():
+        coefficient = timecourse_df.pivot(index="subject_ID", columns="time", values=term)
+        times, mean, sem = coefficient.columns.to_numpy(), coefficient.mean(), coefficient.sem()
+        ax.fill_between(times, mean - sem, mean + sem, color=color, alpha=0.2, lw=0)
+        ax.plot(times, mean, color=color, lw=1.2, label=label)
+    ax.axvline(0, color="k", ls="--", lw=0.8, alpha=0.5)
+    ax.axhline(0, color="k", lw=0.5)
+    ax.set_xticks([-2, -1, 0, 1])
+    ax.set_xlabel("time from tower entry (s)")
+    ax.set_ylabel("similarity coefficient")
+    ax.legend(frameon=False, fontsize="small", handlelength=1.2, loc="upper left")
+    ax.spines[["top", "right"]].set_visible(False)
+    return ax
+
+
+# %% Plotting: summary
+
+
+def plot_summary(rsa_df, null_df, noise_ceiling_df, unique_contribution_df, timecourse_df, fontsize=6):
+    """
+    One-row summary: A similarity regression coefficients against the Mantel null (plot_coefficients), B out-of-session
+    shares of the noise ceiling (plot_noise_ceiling), C held-out unique contributions (plot_unique_contribution),
+    D coefficients over time from tower entry (plot_timecourse).
+    Returns the figure
+    """
+    rc = {
+        "font.size": fontsize,
+        "axes.titlesize": fontsize + 0.5,
+        "axes.labelsize": fontsize,
+        "xtick.labelsize": fontsize - 0.5,
+        "ytick.labelsize": fontsize - 0.5,
+        "legend.fontsize": fontsize - 0.5,
+        "axes.linewidth": 0.6,
+        "xtick.major.width": 0.6,
+        "ytick.major.width": 0.6,
+        "xtick.major.size": 2.5,
+        "ytick.major.size": 2.5,
+    }
+    with plt.rc_context(rc):
+        f = plt.figure(figsize=(7.2, 2))
+        grid = f.add_gridspec(
+            1, 4, width_ratios=[1.5, 1, 0.9, 1.5], left=0.07, right=0.98, bottom=0.25, top=0.8, wspace=0.55
+        )
+        ax_A, ax_B, ax_C, ax_D = [f.add_subplot(grid[i]) for i in range(4)]
+        plot_coefficients(rsa_df, null_df, ax=ax_A)
+        plot_noise_ceiling(noise_ceiling_df, ax=ax_B)
+        plot_unique_contribution(unique_contribution_df, ax=ax_C)
+        plot_timecourse(timecourse_df, ax=ax_D)
+        # panel letters and titles at each panel's left edge (tick labels included)
+        f.canvas.draw()
+        panels = [
+            (ax_A, "A", "structure in the left-right code"),
+            (ax_B, "B", "reliable pattern"),
+            (ax_C, "C", "unique contribution"),
+            (ax_D, "D", "time course"),
+        ]
+        for ax, letter, title in panels:
+            x0 = ax.get_tightbbox().transformed(f.transFigure.inverted()).x0
+            f.text(x0, 0.93, letter, fontsize=fontsize + 3, fontweight="bold", va="baseline")
+            f.text(x0 + 0.018, 0.93, title, fontsize=fontsize + 0.5, va="baseline")
+        f.text(0.005, 0.01, f"mean ± SEM across n = {len(rsa_df)} subjects", fontsize=fontsize - 0.5, color="0.4")
+    return f
 
 
 # %% Temporary checks (development only)

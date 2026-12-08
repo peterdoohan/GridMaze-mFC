@@ -366,7 +366,8 @@ def walk_to_goal(
 ):
     """
     Walk from the start node until the goal node is reached (or max_node_steps), choosing an exit at every node:
-        "random_diffusion":  any exit
+        "random_diffusion":  any exit, then on the edge carry on or turn back with equal probability (a random walk on
+                             nodes and edges, as random_walk above)
         "forward_diffusion": any exit that does not turn back (unless at a dead end)
         "vector":            the non-backtracking exit best aligned with the direction to the goal (cosine evaluated
                              from the edge the exit leads onto, as vector() above)
@@ -406,6 +407,9 @@ def walk_to_goal(
                 weights = np.ones(len(actions))
         action = actions[rng.choice(len(actions), p=weights / weights.sum())]
         next_node, edge = exits[action]
+        if policy == "random_diffusion" and rng.random() < 0.5:  # turn back half way along the edge
+            place_directions += [(node, action), (edge, {"N": "S", "S": "N", "E": "W", "W": "E"}[action])]
+            continue
         place_directions += [(node, action), (edge, action)]
         previous, node = node, next_node
     return place_directions, node == goal

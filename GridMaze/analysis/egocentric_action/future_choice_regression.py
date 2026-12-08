@@ -22,6 +22,7 @@ import pandas as pd
 from joblib import Parallel, delayed
 import matplotlib.pyplot as plt
 from scipy import stats
+from statsmodels.stats.multitest import multipletests
 from scipy.interpolate import interp1d
 from scipy.ndimage import gaussian_filter1d
 
@@ -444,24 +445,61 @@ def get_regression_df(
     return pd.concat(rows, ignore_index=True)
 
 
+def get_window_stats_df(
+    regression_df,
+    windows=[(-2, -1), (-1, -0.4), (-0.4, 0), (0, 1), (1, 2)],  # s from tower entry
+    alternative="greater",  # one-sample t-test against 0: "greater" or "two-sided"
+    correction="fdr_bh",  # across regressors within each window (statsmodels multipletests method), None = off
+):
+    """
+    Across subjects: weight of each regressor averaged over the time bins in each window (equal to the weight fitted
+    to the window-averaged signal, as the regressors do not change over time), tested against 0 with a one-sample
+    t-test across subjects, p-values corrected across regressors within each window.
+    Returns df [n_windows x n_regressors rows, (window, regressor, mean, sem, t, p, p_corrected, n_positive,
+    n_subjects)]
+    """
+    rows = []
+    for window in windows:
+        in_window = regression_df.time.ge(window[0]) & regression_df.time.lt(window[1])
+        beta = regression_df[in_window].groupby(["subject_ID", "regressor"], sort=False).beta.mean().unstack()
+        for regressor, b in beta.items():
+            t = stats.ttest_1samp(b, 0, alternative=alternative)
+            rows.append(
+                {
+                    "window": window,
+                    "regressor": regressor,
+                    "mean": b.mean(),
+                    "sem": stats.sem(b),
+                    "t": t.statistic,
+                    "p": t.pvalue,
+                    "n_positive": (b > 0).sum(),
+                    "n_subjects": len(b),
+                }
+            )
+    stats_df = pd.DataFrame(rows)
+    stats_df["p_corrected"] = stats_df.p
+    if correction is not None:
+        for window, df in stats_df.groupby("window", sort=False):
+            stats_df.loc[df.index, "p_corrected"] = multipletests(df.p, method=correction)[1]
+    return stats_df
+
+
 def print_regression_stats(
     regression_df,
     windows=[(-2, -1), (-1, -0.4), (-0.4, 0), (0, 1), (1, 2)],  # s from tower entry
+    alternative="greater",
+    correction="fdr_bh",
 ):
-    """
-    Across subjects: weight of each regressor averaged over the time bins in each window (mean ± SEM, one-sample t-test
-    against 0, subjects with a positive weight).
-    """
-    n = regression_df.subject_ID.nunique()
-    print(f"weights (d′), mean ± SEM, n = {n} subjects")
-    for regressor, df in regression_df.groupby("regressor", sort=False):
+    """Print get_window_stats_df: weights (mean ± SEM), t-test and corrected p for each regressor and window."""
+    stats_df = get_window_stats_df(regression_df, windows, alternative, correction)
+    n = stats_df.n_subjects.iloc[0]
+    print(f"weights (d′), mean ± SEM, n = {n} subjects, {alternative} t-test, p corrected: {correction}")
+    for regressor, df in stats_df.groupby("regressor", sort=False):
         print(f"{regressor}:")
-        for window in windows:
-            in_window = df.time.ge(window[0]) & df.time.lt(window[1])
-            beta = df[in_window].groupby("subject_ID").beta.mean()
-            t = stats.ttest_1samp(beta, 0)
-            print(f"    {window[0]} to {window[1]} s: {beta.mean():+.3f} ± {stats.sem(beta):.3f}, ", end="")
-            print(f"t({n - 1}) = {t.statistic:.2f}, p = {t.pvalue:.4f}, {(beta > 0).sum()}/{n} positive")
+        for _, row in df.iterrows():
+            window, mean, sem = row["window"], row["mean"], row["sem"]
+            print(f"    {window[0]} to {window[1]} s: {mean:+.3f} ± {sem:.3f}, t({n - 1}) = {row['t']:.2f}, ", end="")
+            print(f"p = {row['p']:.4f}, p corrected = {row['p_corrected']:.4f}, {row['n_positive']}/{n} positive")
 
 
 # %% Plotting
@@ -517,29 +555,35 @@ def plot_window_weights(
     regression_df,
     window=(-0.8, -0.4),  # s from tower entry, before turn movement starts
     cmap="managua",
+    alternative="greater",  # as get_window_stats_df
+    correction="fdr_bh",
     alpha=0.05,
     ax=None,
 ):
     """
     Weight of each choice regressor averaged over window (get_regression_df), against the choice's position relative
-    to n: one grey line per subject, mean ± SEM across subjects in the colours of plot_regression_weights, * where the
-    weight differs from 0 across subjects (one-sample t-test, p < alpha, uncorrected; see print_regression_stats).
+    to n: one grey dot per subject, mean ± SEM across subjects in the colours of plot_regression_weights, * where
+    the weight differs from 0 across subjects (get_window_stats_df: one-sided t-test, BH-corrected across choices,
+    p < alpha).
     """
     if ax is None:
-        f, ax = plt.subplots(1, 1, figsize=(2, 1.8))
+        f, ax = plt.subplots(1, 1, figsize=(1, 1.8))
     in_window = regression_df.time.ge(window[0]) & regression_df.time.lt(window[1])
     choice_df = regression_df[in_window & regression_df.regressor.str.startswith("choice")]
     beta = choice_df.groupby(["subject_ID", "regressor"]).beta.mean().unstack()  # [subjects, regressors]
     lags = np.array([int(r.split("_")[1][1:] or 0) for r in beta.columns])
     beta = beta.iloc[:, np.argsort(lags)]
     lags = np.sort(lags)
+    choices_df = regression_df[regression_df.regressor.isin(beta.columns)]  # correct across choices only
+    stats_df = get_window_stats_df(choices_df, [window], alternative, correction)
+    p_corrected = stats_df.set_index("regressor").p_corrected[beta.columns].to_numpy()
     max_lag = max(abs(lags))
-    ax.plot(lags, beta.to_numpy().T, color="silver", lw=0.6, zorder=1)
-    for lag, b in zip(lags, beta.T.to_numpy()):
+    ax.scatter(np.repeat(lags, len(beta)), beta.to_numpy().T.ravel(), color="silver", s=4, lw=0, zorder=1)
+    for lag, b, p in zip(lags, beta.T.to_numpy(), p_corrected):
         distance = 0.15 + 0.35 * (abs(lag) - 1) / max(max_lag - 1, 1)
         color = "k" if lag == 0 else plt.get_cmap(cmap)(0.5 + np.sign(lag) * distance)
-        ax.errorbar(lag, b.mean(), stats.sem(b), color=color, marker="o", ms=3.5, lw=1.2, zorder=2)
-        if stats.ttest_1samp(b, 0).pvalue < alpha:
+        ax.errorbar(lag, b.mean(), stats.sem(b), color=color, marker="o", ms=3.2, lw=0.9, zorder=2)
+        if p < alpha:
             above = b.mean() > 0
             y = b.mean() + stats.sem(b) if above else b.mean() - stats.sem(b)
             ax.text(lag, y, "*", ha="center", va="bottom" if above else "top")
@@ -549,3 +593,69 @@ def plot_window_weights(
     ax.set_ylabel(f"left - right weight (d′)\n{window[0]:g} to {window[1]:g} s")
     ax.spines[["top", "right"]].set_visible(False)
     return ax
+
+
+# %% Plotting: summary
+
+
+def plot_summary(
+    neighbours=["all", "free"],  # one row each: "all" tower entries, "free" choices only (get_input_data)
+    window=(-0.8, -0.4),  # s from tower entry, before turn movement starts
+    fontsize=6,
+):
+    """
+    Summary of the choice regression (default settings, cached projections from get_projection_df), one row per
+    neighbour definition (A, B, ...): left, weights of past, current and future choices over time from tower entry n
+    (plot_regression_weights), with the pre-turn window shaded; right, weights in the pre-turn window with one-sided,
+    BH-corrected t-tests across subjects (plot_window_weights). The right panel shares the left panel's y axis, and
+    its colours are the key for the left panel.
+    Returns the figure
+    """
+    rc = {
+        "font.size": fontsize,
+        "axes.titlesize": fontsize + 0.5,
+        "axes.labelsize": fontsize,
+        "xtick.labelsize": fontsize - 0.5,
+        "ytick.labelsize": fontsize - 0.5,
+        "legend.fontsize": fontsize - 0.5,
+        "axes.linewidth": 0.6,
+        "xtick.major.width": 0.6,
+        "ytick.major.width": 0.6,
+        "xtick.major.size": 2.5,
+        "ytick.major.size": 2.5,
+    }
+    labels = {"all": "neighbours: all tower entries", "free": "neighbours: free choices only"}
+    n_rows = len(neighbours)
+    with plt.rc_context(rc):
+        f = plt.figure(figsize=(3.6, 0.3 + 1.75 * n_rows))
+        grid = f.add_gridspec(
+            n_rows, 2, width_ratios=[1.9, 1], left=0.13, right=0.97, bottom=0.25 / n_rows, top=1 - 0.17 / n_rows,
+            wspace=0.3, hspace=0.6,
+        )
+        rows = []
+        for i, n in enumerate(neighbours):
+            regression_df = get_regression_df(get_projection_df(neighbours=n, verbose=False))
+            ax_time = f.add_subplot(grid[i, 0])
+            ax_window = f.add_subplot(grid[i, 1], sharey=ax_time)
+            plot_regression_weights(regression_df, legend=False, ax=ax_time)
+            ax_time.axvspan(*window, color="0.92", lw=0, zorder=0)
+            plot_window_weights(regression_df, window=window, ax=ax_window)
+            ax_window.set_ylabel("")
+            ax_window.tick_params(labelleft=False)
+            ax_window.set_title(f"{window[0]:g} to {window[1]:g} s")
+            rows.append((ax_time, chr(ord("A") + i), labels[n]))
+        # same y axis in every row
+        y_lims = np.array([ax.get_ylim() for ax, _, _ in rows])
+        for ax, _, _ in rows:
+            ax.set_ylim(y_lims[:, 0].min(), y_lims[:, 1].max())
+            ax.set_yticks([0, 0.5, 1, 1.5])
+        # row letters and titles at the left edge of the rows (tick labels included)
+        f.canvas.draw()
+        x0 = min(ax.get_tightbbox().transformed(f.transFigure.inverted()).x0 for ax, _, _ in rows)
+        for ax, letter, title in rows:
+            y = ax.get_position().y1 + 0.055 / n_rows  # level with the window panel title
+            f.text(x0, y, letter, fontsize=fontsize + 3, fontweight="bold", va="baseline")
+            f.text(x0 + 0.045, y, title, fontsize=fontsize + 0.5, va="baseline")
+        n_subjects = regression_df.subject_ID.nunique()
+        f.text(0.005, 0.005, f"mean ± SEM across n = {n_subjects} subjects", fontsize=fontsize - 0.5, color="0.4")
+    return f

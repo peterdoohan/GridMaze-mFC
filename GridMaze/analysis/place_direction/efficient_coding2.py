@@ -35,6 +35,7 @@ import numpy as np
 import pandas as pd
 from matplotlib import pyplot as plt
 from matplotlib.lines import Line2D
+from scipy import linalg
 from scipy.stats import ttest_rel
 
 from GridMaze.maze import representations as mr
@@ -213,25 +214,28 @@ def get_variance_explained_stats(
     all-trial map, unsampled place-directions filled with the neuron's mean rate (efficient_coding.py).
     segment_subspace: project tuning and behaviour onto get_segment_basis.
     trial_cut: "harmonised" or "paper" (see get_input_data).
-    centring (forward): "self", neurons centred by the mean of the subject's other neurons, or "explaining", by the
-    mean of the explaining data (default of efficient_coding.py, only without cross_half).
+    centring: "self", the explained data centred by the mean of the same data type in the subject's other sessions,
+    or "explaining", by the mean of the explaining data (efficient_coding.py): forward, held-out neurons centred by the
+    behaviour's (or other neurons') mean; reverse, held-out behaviour explained by neural components centred by the
+    other sessions' neurons' mean (the behaviour's own components always use the behaviour's mean).
     Shuffled neurons keep each neuron's rates but move them between place-directions (averaged over n_shuffles): across
     the directions of each place ("direction_shuffled") or across places of the same type (node or edge) and visit
     frequency ("place_shuffled"). Only sampled place-directions are moved, the same way in both halves.
     Neurons without spikes in one of the maps used are left out (one neuron, rooms_maze).
-    Results are saved and loaded for the default construction only, and loaded only when input_data is None.
+    Results are saved and loaded per construction (direction, trial_cut, cross_half, segment_subspace, centring;
+    with the n_shuffles and seed they were saved with), and only when input_data is None.
     Returns stats_df, one row per (neurons, subject_ID, session, condition): n neurons (forward) or trials (reverse),
     total variance of the explained data (in all place-directions: total_full, and in the subspace: total) and the
     variance captured by component_0, component_1, ... condition: the explaining data (forward) or the explained
     behaviour (reverse).
     """
-    default = cross_half and segment_subspace and trial_cut == "harmonised" and centring == "self"
-    file_name = f"{maze_name}_stats.parquet" if direction == "forward" else f"{maze_name}_reverse_stats.parquet"
-    save_path = RESULTS_DIR / "variance_explained" / file_name
-    if default and input_data is None and not save and save_path.exists():
+    variance = "cross_half" if cross_half else "all_trials"
+    space = "segment" if segment_subspace else "tower_edge"
+    construction = f"{direction}_{trial_cut}_{variance}_{space}_{centring}"
+    save_path = RESULTS_DIR / "variance_explained" / f"{maze_name}_{construction}.parquet"
+    if input_data is None and not save and save_path.exists():
         return pd.read_parquet(save_path)
-    assert (default and input_data is None) or not save, "only the default construction of the cached data is saved"
-    assert centring == "self" or not cross_half, "cross-half products need neurons centred by their own mean"
+    assert input_data is None or not save, "only results from the cached input data are saved"
     neurons_df, behaviour_df = get_input_data(maze_name) if input_data is None else input_data
     place_directions = neurons_df.columns
     S = np.eye(len(place_directions))
@@ -289,7 +293,7 @@ def get_variance_explained_stats(
                     for draw in draws:
                         means = [np.concatenate([draw[s][h] for s in train]).mean(axis=0) for h in range(len(halves))]
                         for condition, (components, rank, explaining_mean) in bases.items():
-                            centres = means if centring == "self" else [explaining_mean]
+                            centres = means if centring == "self" else [explaining_mean] * len(halves)
                             centred = [(m - centre) * keep for m, centre in zip(draw[held_out], centres)]
                             captured[condition].append(
                                 _get_captured_variance(centred[0], centred[-1], S, components, rank)
@@ -307,8 +311,10 @@ def get_variance_explained_stats(
                 for neurons, draws in neuron_sets.items():
                     captured = {name: [] for name in targets}
                     for draw in draws:
-                        components, rank, _ = _get_neural_components(draw, sampled, train, S, cross_half)
+                        components, rank, neural_mean = _get_neural_components(draw, sampled, train, S, cross_half)
                         for name, Y in targets.items():
+                            if centring == "explaining":
+                                Y = behaviour[held_out][name] - neural_mean
                             captured[name].append(_get_captured_variance(Y, Y, S, components, rank))
                     for name, values in captured.items():
                         results.append([neurons, subject, held_out, name, len(targets[name]), *np.mean(values, axis=0)])
@@ -323,15 +329,15 @@ def get_variance_explained_stats(
 def _get_neural_components(maps, sampled, sessions, S, cross_half):
     """
     Components of the tuning maps of the neurons of sessions (maps: {session: [map per half]}) in the subspace S, as
-    columns of a complete orthonormal basis, with their rank and the mean map. cross_half: eigenvectors of the
-    symmetrised cross-half covariance (place-directions not sampled in a session set to zero after centring) ordered
-    by eigenvalue, with its exact null space (e.g. place-directions never sampled) last and past the rank, as its
-    order is arbitrary; else principal components of the all-trial maps.
+    columns of a complete orthonormal basis, with their rank and the mean map (averaged over halves). cross_half:
+    eigenvectors of the symmetrised cross-half covariance (place-directions not sampled in a session set to zero after
+    centring) ordered by eigenvalue, with its exact null space (e.g. place-directions never sampled) last and past the
+    rank, as its order is arbitrary; else principal components of the all-trial maps.
     """
     n_halves = len(maps[sessions[0]])
     means = [np.concatenate([maps[s][h] for s in sessions]).mean(axis=0) for h in range(n_halves)]
     if not cross_half:
-        return (*_get_components(np.concatenate([maps[s][0] for s in sessions]) @ S), means[0])
+        return (*_get_components(np.concatenate([maps[s][0] for s in sessions]) @ S), np.mean(means, axis=0))
     covariance = 0
     for s in sessions:
         A, B = [((m - mean) * sampled[s]) @ S for m, mean in zip(maps[s], means)]
@@ -339,7 +345,7 @@ def _get_neural_components(maps, sampled, sessions, S, cross_half):
     eigenvalues, eigenvectors = np.linalg.eigh(covariance + covariance.T)
     is_null = np.abs(eigenvalues) <= np.abs(eigenvalues).max() * 1e-10
     order = np.lexsort((-eigenvalues, is_null))  # non-null by decreasing eigenvalue, then the null space
-    return eigenvectors[:, order], int((~is_null).sum()), means[0]
+    return eigenvectors[:, order], int((~is_null).sum()), np.mean(means, axis=0)
 
 
 def _get_captured_variance(A, B, S, components, rank):
@@ -356,7 +362,10 @@ def _get_captured_variance(A, B, S, components, rank):
 
 def _get_components(X):
     """Principal components of X as columns of a complete orthonormal basis, and the rank of the centred data."""
-    singular_values, components = np.linalg.svd(X - X.mean(axis=0), full_matrices=True)[1:]
+    try:
+        singular_values, components = np.linalg.svd(X - X.mean(axis=0), full_matrices=True)[1:]
+    except np.linalg.LinAlgError:  # the default SVD driver can fail to converge (maze_1, all place-directions)
+        singular_values, components = linalg.svd(X - X.mean(axis=0), full_matrices=True, lapack_driver="gesvd")[1:]
     return components.T, int((singular_values > singular_values[0] * 1e-10).sum())
 
 
@@ -503,7 +512,7 @@ def plot_variance_explained_summary(
     auc_conditions = conditions if reverse else ["neural_data"] + conditions
     metric_names = ["AUC", "Efficiency"]
     key = "resample" if curves_by == "bootstrap" else "subject_ID"
-    f = plt.figure(figsize=(len(stats_dfs) * (2.1 + 1.3 * len(metric_names)), 2.2))
+    f = plt.figure(figsize=(len(stats_dfs) * (3.4 + 1.3 * len(metric_names)), 3.4))
     maze_specs = f.add_gridspec(1, len(stats_dfs), wspace=0.5)
     axes = []
     for maze_spec, (maze_name, stats_df) in zip(maze_specs, stats_dfs.items()):
@@ -518,7 +527,7 @@ def plot_variance_explained_summary(
             own_ve_df = get_variance_explained(stats_df, by=curves_by, neurons="behaviour", n_resamples=n_resamples)[1]
             curves = [(own_ve_df, condition, "-") for condition in conditions] + curves
         spec = maze_spec.subgridspec(
-            2, 1 + len(metrics), width_ratios=(1, *[0.5] * len(metrics)), height_ratios=(0.3, 1), hspace=0.2, wspace=1.4
+            2, 1 + len(metrics), width_ratios=(2.2, *[0.5] * len(metrics)), height_ratios=(0.3, 1), hspace=0.2, wspace=0.9
         )
         maze_axes = [f.add_subplot(spec[:, 0])] + [f.add_subplot(spec[1, i + 1]) for i in range(len(metrics))]
         for ax in maze_axes:
@@ -531,6 +540,7 @@ def plot_variance_explained_summary(
             color = CONDITION_COLORS[condition]
             maze_axes[0].plot(condition_ve.columns, mean, color=color, linestyle=linestyle, linewidth=1.0, alpha=0.8)
             maze_axes[0].fill_between(condition_ve.columns, mean - std, mean + std, color=color, alpha=0.15, linewidth=0)
+        maze_axes[0].set_box_aspect(1)  # square, so the curves separate
         maze_axes[0].set_title(maze_name, fontsize=8)
         maze_axes[0].set_ylabel("Prop. \n variance explained")
         maze_axes[0].set_xlabel("n components")
